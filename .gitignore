@@ -4,6 +4,8 @@ config.*.local.json
 config.json
 .work/
 *.log
+clash-ssh-proxy-bootstrap-*.zip
+clash-ssh-proxy-bootstrap-*.zip.sha256
 
 # Credentials must never be committed
 auth.json
@@ -14,6 +16,8 @@ secrets.json
 *.ppk
 *.p12
 *.pfx
+*.ed25519
+*.ed25519.pub
 id_rsa
 id_rsa.pub
 id_ed25519

@@ -15,12 +15,28 @@ config_dir="$HOME/.config/clash-ssh-proxy"
     exit 1
 }
 
+caller_proxy_active=false
+if [[ -n "${http_proxy:-}${HTTP_PROXY:-}${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]]; then
+    caller_proxy_active=true
+fi
+
 # shellcheck disable=SC1091
 . "$config_dir/proxy-on.sh"
 
+port="${CLASH_SSH_PROXY##*:}"
 if command -v ss >/dev/null 2>&1; then
-    port="${CLASH_SSH_PROXY##*:}"
-    ss -ltn | grep -qE "127[.]0[.]0[.]1:${port}[[:space:]]"
+    if listeners="$(ss -ltn 2>/dev/null)" && [[ -n "$listeners" ]]; then
+        if grep -E "(^|[[:space:]])(0[.]0[.]0[.]0|[*]|\[::\]|:::):${port}([[:space:]]|$)" >/dev/null <<< "$listeners"; then
+            if [[ "$quiet" == false ]]; then
+                printf 'Warning: Clash SSH proxy port %s is bound to all interfaces (check sshd GatewayPorts)\n' "$port" >&2
+            fi
+        elif ! grep -E "(^|[[:space:]])(127[.]0[.]0[.]1|\[::ffff:127[.]0[.]0[.]1\]|::ffff:127[.]0[.]0[.]1):${port}([[:space:]]|$)" >/dev/null <<< "$listeners"; then
+            if [[ "$quiet" == false ]]; then
+                printf 'Clash SSH proxy tunnel is not listening on 127.0.0.1:%s\n' "$port" >&2
+            fi
+            exit 1
+        fi
+    fi
 fi
 
 health_urls=(
@@ -47,4 +63,7 @@ fi
 
 if [[ "$quiet" == false ]]; then
     printf 'Clash SSH proxy OK: %s (via %s)\n' "$CLASH_SSH_PROXY" "$working_url"
+    if [[ "$caller_proxy_active" == false ]]; then
+        printf 'Note: proxy variables are currently disabled in your shell (run proxy_on to enable).\n'
+    fi
 fi

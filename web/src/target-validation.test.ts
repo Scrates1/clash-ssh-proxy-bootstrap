@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { targetToForm } from './manager-state'
-import { findRemotePortConflict, suggestRemoteProxyPort } from './target-validation'
+import { findRemotePortConflict, suggestRemoteProxyPort, TARGET_NAME_HTML_PATTERN } from './target-validation'
 import type { Target } from './types'
 
 const primary: Target = {
@@ -31,5 +31,12 @@ describe('remote proxy port validation', () => {
   it('wraps at the maximum port without suggesting a privileged or invalid port', () => {
     const targets = [{ ...primary, remotePort: 65535 }, { ...primary, id: 'tgt-low', remotePort: 1024 }]
     expect(suggestRemoteProxyPort({ ...form, remoteProxyPort: 65535 }, targets)).toBe(1025)
+  })
+
+  it('uses an HTML pattern valid under Chromium RegExp /v unicodeSets mode', () => {
+    const htmlPatternRegex = new RegExp(`^(?:${TARGET_NAME_HTML_PATTERN})$`, 'v')
+    expect(htmlPatternRegex.test('benchmark-sast_01.prod')).toBe(true)
+    expect(htmlPatternRegex.test('-leading-dash')).toBe(false)
+    expect(htmlPatternRegex.test('bad space')).toBe(false)
   })
 })

@@ -1,9 +1,201 @@
-# UI startup helpers used before elevation and single-instance checks.
+# UI startup, single-instance wakeup, de-elevated browser launch, and system tray helpers.
 
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Initialize-UiNativeHelpers {
+    if ('ClashSshProxyUiNative' -as [type]) { return }
+    $source = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class ClashSshProxyUiNative
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES
+    {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+        string StringSecurityDescriptor,
+        uint StringSDRevision,
+        out IntPtr SecurityDescriptor,
+        out uint SecurityDescriptorSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeWaitHandle CreateEvent(
+        ref SECURITY_ATTRIBUTES lpEventAttributes,
+        bool bManualReset,
+        bool bInitialState,
+        string lpName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenEvent(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetEvent(IntPtr hEvent);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    public static SafeWaitHandle CreateCrossIntegrityAutoResetEvent(string name, string userSid)
+    {
+        // Grant EVENT_ALL_ACCESS to SYSTEM, Administrators, and the interactive user SID,
+        // with a Medium Mandatory Label so a non-elevated second launch can signal it without UAC.
+        string sddl = "D:(A;;0x001F0003;;;SY)(A;;0x001F0003;;;BA)";
+        if (!string.IsNullOrWhiteSpace(userSid))
+        {
+            sddl += "(A;;0x001F0003;;;" + userSid.Trim() + ")";
+        }
+        sddl += "S:(ML;;NW;;;ME)";
+
+        IntPtr pSd = IntPtr.Zero;
+        uint sdSize = 0;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out pSd, out sdSize))
+        {
+            return null;
+        }
+        try
+        {
+            SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+            sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            sa.lpSecurityDescriptor = pSd;
+            sa.bInheritHandle = false;
+            SafeWaitHandle handle = CreateEvent(ref sa, false, false, name);
+            if (handle == null || handle.IsInvalid)
+            {
+                if (handle != null) handle.Dispose();
+                return null;
+            }
+            return handle;
+        }
+        finally
+        {
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    public static bool TrySignalExistingEvent(string name)
+    {
+        const uint EVENT_MODIFY_STATE = 0x0002;
+        IntPtr hEvent = OpenEvent(EVENT_MODIFY_STATE, false, name);
+        if (hEvent == IntPtr.Zero)
+        {
+            return false;
+        }
+        try
+        {
+            return SetEvent(hEvent);
+        }
+        finally
+        {
+            CloseHandle(hEvent);
+        }
+    }
+
+    private static readonly HashSet<string> BrowserProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedge", "chrome", "firefox", "brave", "vivaldi", "opera", "applicationframehost"
+    };
+
+    public static bool TryActivateBrowserWindow(string[] appTitles)
+    {
+        if (appTitles == null || appTitles.Length == 0) return false;
+        IntPtr matchedHwnd = IntPtr.Zero;
+
+        EnumWindows((hWnd, lParam) =>
+        {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0 || len > 512) return true;
+            StringBuilder sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString();
+
+            bool titleMatches = false;
+            foreach (string candidate in appTitles)
+            {
+                if (string.IsNullOrWhiteSpace(candidate)) continue;
+                if (string.Equals(title, candidate, StringComparison.Ordinal) ||
+                    title.StartsWith(candidate + " - ", StringComparison.Ordinal) ||
+                    title.StartsWith(candidate + " \u2014 ", StringComparison.Ordinal))
+                {
+                    titleMatches = true;
+                    break;
+                }
+            }
+            if (!titleMatches) return true;
+
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return true;
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)pid))
+                {
+                    if (!BrowserProcessNames.Contains(proc.ProcessName)) return true;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+
+            matchedHwnd = hWnd;
+            return false;
+        }, IntPtr.Zero);
+
+        if (matchedHwnd == IntPtr.Zero) return false;
+        if (IsIconic(matchedHwnd))
+        {
+            ShowWindow(matchedHwnd, 9); // SW_RESTORE
+        }
+        SetForegroundWindow(matchedHwnd);
+        return true;
+    }
+}
+'@
+    Add-Type -TypeDefinition $source -ErrorAction Stop
 }
 
 function Get-UiInstanceMutexName {
@@ -58,21 +250,168 @@ function Exit-UiInstanceMutex {
 function New-UiBrowserOpenEvent {
     param([string]$MutexName)
 
-    return [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$MutexName.OpenBrowser")
+    $eventName = "$MutexName.OpenBrowser"
+    try {
+        Initialize-UiNativeHelpers
+        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $safeHandle = [ClashSshProxyUiNative]::CreateCrossIntegrityAutoResetEvent($eventName, $userSid)
+        if ($null -ne $safeHandle -and -not $safeHandle.IsInvalid) {
+            $wrapper = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset)
+            $wrapper.SafeWaitHandle.Close()
+            $wrapper.SafeWaitHandle = $safeHandle
+            return $wrapper
+        }
+    }
+    catch {}
+    return [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, $eventName)
+}
+
+function Test-SignaledExistingUiInstance {
+    param([string]$MutexName)
+
+    $eventName = "$MutexName.OpenBrowser"
+    try {
+        Initialize-UiNativeHelpers
+        return [ClashSshProxyUiNative]::TrySignalExistingEvent($eventName)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Start-ElevatedReactHost {
+    param(
+        [string]$HostScriptPath,
+        [string]$ResolvedConfigPath,
+        [int]$Port,
+        [switch]$OpenBrowser,
+        [switch]$SmokeTest,
+        [switch]$BrowserTest
+    )
+
+    $argumentValues = @(
+        '-NoLogo',
+        '-NoProfile',
+        '-WindowStyle', 'Hidden',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', $HostScriptPath,
+        '-Config', $ResolvedConfigPath,
+        '-Port', [string]$Port
+    )
+    if ($OpenBrowser) { $argumentValues += '-OpenBrowser' }
+    if ($SmokeTest) { $argumentValues += '-SmokeTest' }
+    if ($BrowserTest) { $argumentValues += '-BrowserTest' }
+    $argumentLine = ($argumentValues | ForEach-Object {
+        ConvertTo-WindowsArgument ([string]$_)
+    }) -join ' '
+
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList $argumentLine | Out-Null
+    }
+    catch [System.ComponentModel.Win32Exception] {
+        # ERROR_CANCELLED (1223): user declined the UAC prompt intentionally.
+        if ($_.Exception.NativeErrorCode -eq 1223) {
+            return
+        }
+        throw
+    }
+}
+
+function Invoke-DesktopExplorerLaunch {
+    param(
+        [string]$FilePath,
+        [string]$Arguments = ''
+    )
+
+    $shellWindows = $null
+    $desktopWindow = $null
+    $document = $null
+    $shellApp = $null
+    try {
+        # Connect to the live Medium-IL Explorer shell window via CLSID_ShellWindows
+        # so the browser never inherits the host's High-IL Administrator token.
+        $shellWindowsType = [Type]::GetTypeFromCLSID([Guid]'9BA05972-F6A8-11CF-A442-00A0C90A8F39')
+        if ($null -eq $shellWindowsType) { return $false }
+        $shellWindows = [Activator]::CreateInstance($shellWindowsType)
+        $emptyRef = [NullString]::Value
+        $hwndOut = 0
+        # SWC_DESKTOP = 8, SWFO_NEEDDISPATCH = 1
+        $desktopWindow = $shellWindows.FindWindowSW(0, [ref]$emptyRef, 8, [ref]$hwndOut, 1)
+        if ($null -eq $desktopWindow) { return $false }
+        $document = $desktopWindow.Document
+        if ($null -eq $document) { return $false }
+        $shellApp = $document.Application
+        if ($null -eq $shellApp) { return $false }
+        $shellApp.ShellExecute($FilePath, $Arguments, '', 'open', 1)
+        return $true
+    }
+    catch {
+        return $false
+    }
+    finally {
+        foreach ($comObj in @($shellApp, $document, $desktopWindow, $shellWindows)) {
+            if ($null -ne $comObj -and [Runtime.InteropServices.Marshal]::IsComObject($comObj)) {
+                try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObj) } catch {}
+            }
+        }
+    }
+}
+
+$script:LastBrowserLaunchUtc = [DateTime]::MinValue
+
+function Resolve-EdgeBrowserPath {
+    $edgeCommand = Get-Command 'msedge.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $edgeCommand -and (Test-Path -LiteralPath $edgeCommand.Source -PathType Leaf)) {
+        return $edgeCommand.Source
+    }
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\Application\msedge.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return $null
 }
 
 function Open-ManagerBrowser {
     param([string]$Url)
 
-    $edge = $null
-    $edgeCommand = Get-Command 'msedge.exe' -ErrorAction SilentlyContinue
-    if ($null -ne $edgeCommand) { $edge = $edgeCommand.Source }
-    foreach ($candidate in @((Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'))) {
-        if ($null -eq $edge -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $edge = $candidate }
+    $nowUtc = [DateTime]::UtcNow
+    if (($nowUtc - $script:LastBrowserLaunchUtc).TotalMilliseconds -lt 1200) {
+        return
     }
-    # The browser is the visible, interactive part of the application.
-    if ($null -ne $edge) { Start-Process -FilePath $edge -ArgumentList "--app=$Url" | Out-Null }
-    else { Start-Process -FilePath $Url | Out-Null }
+    $script:LastBrowserLaunchUtc = $nowUtc
+
+    $edge = Resolve-EdgeBrowserPath
+    $appArg = ConvertTo-WindowsArgument "--app=$Url"
+    if (Test-Administrator) {
+        $launchedDeElevated = if ($null -ne $edge) {
+            Invoke-DesktopExplorerLaunch -FilePath $edge -Arguments $appArg
+        }
+        else {
+            Invoke-DesktopExplorerLaunch -FilePath $Url -Arguments ''
+        }
+        if (-not $launchedDeElevated) {
+            $msg = "Windows Explorer desktop shell is unavailable, so the browser was not opened as Administrator. Open your browser manually at:`r`n$Url"
+            if ($null -ne $script:TrayState -and $null -ne $script:TrayState.NotifyIcon) {
+                Show-ManagerTrayNotification -Message 'Explorer shell unavailable; refusing to open an elevated browser.' -IsError $true
+            }
+            else {
+                Show-ManagerUiError $msg
+            }
+        }
+        return
+    }
+    if ($null -ne $edge) {
+        Start-Process -FilePath $edge -ArgumentList $appArg | Out-Null
+    }
+    else {
+        Start-Process -FilePath $Url | Out-Null
+    }
 }
 
 function Show-RequestedManagerBrowser {
@@ -135,10 +474,13 @@ function Show-UiProcessWindow {
 
 function Show-ExistingManagerWindow {
     $chineseTitle = 'Clash SSH ' + (-join ([char[]]@(0x4ee3, 0x7406, 0x7ba1, 0x7406, 0x5668)))
-    return Show-UiProcessWindow -Process $null -WindowTitles @(
-        'Clash SSH Proxy Manager',
-        $chineseTitle
-    )
+    try {
+        Initialize-UiNativeHelpers
+        return [ClashSshProxyUiNative]::TryActivateBrowserWindow(@('Clash SSH Proxy Manager', $chineseTitle))
+    }
+    catch {
+        return $false
+    }
 }
 
 function Show-ManagerUiError {
@@ -226,8 +568,11 @@ function Get-UiTrayStrings {
             OpenManager = [regex]::Unescape('\u6253\u5f00\u4e3b\u754c\u9762')
             TargetsMenu = [regex]::Unescape('\u4ee3\u7406\u76ee\u6807')
             NoTargets = [regex]::Unescape('\u6682\u65e0\u5df2\u914d\u7f6e\u76ee\u6807')
-            StopAll = [regex]::Unescape('\u505c\u6b62\u6240\u6709\u4ee3\u7406')
-            Exit = [regex]::Unescape('\u9000\u51fa')
+            DisableAll = [regex]::Unescape('\u7981\u7528\u6240\u6709\u4ee3\u7406')
+            DisableAllAndExit = [regex]::Unescape('\u7981\u7528\u6240\u6709\u4ee3\u7406\u5e76\u9000\u51fa')
+            ExitKeepTunnels = [regex]::Unescape('\u9000\u51fa\u6258\u76d8\uff08\u4fdd\u6301\u540e\u53f0\u4ee3\u7406\uff09')
+            ExitIdle = [regex]::Unescape('\u9000\u51fa')
+            ActionFailedTitle = 'Clash SSH ' + [regex]::Unescape('\u4ee3\u7406\u64cd\u4f5c\u5931\u8d25')
         }
     }
     return @{
@@ -237,8 +582,11 @@ function Get-UiTrayStrings {
         OpenManager = 'Open Manager'
         TargetsMenu = 'Proxy Targets'
         NoTargets = 'No configured targets'
-        StopAll = 'Stop All Tunnels'
-        Exit = 'Exit'
+        DisableAll = 'Disable All Tunnels'
+        DisableAllAndExit = 'Disable All & Exit'
+        ExitKeepTunnels = 'Exit Tray (Keep Tunnels)'
+        ExitIdle = 'Exit'
+        ActionFailedTitle = 'Clash SSH Proxy Action Failed'
     }
 }
 
@@ -286,7 +634,6 @@ public class ClashSshProxyMenuRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
     {
-        // Omit legacy Win98 left gutter for a clean modern floating list.
     }
 
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
@@ -481,7 +828,7 @@ function New-ManagerTrayIconGraphic {
         try {
             $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
             $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-            $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+            $pen.EndCap = [System.Drawing.Drawing2D.LineJoin]::Round
             $points = [System.Drawing.PointF[]]@(
                 (New-Object System.Drawing.PointF(6.5, 16.5)),
                 (New-Object System.Drawing.PointF(11.0, 16.5)),
@@ -502,48 +849,108 @@ function New-ManagerTrayIconGraphic {
     }
 }
 
+$script:UiTaskSchedulerService = $null
+$script:UiTaskSchedulerRoot = $null
+
+function Get-UiTaskStateFast {
+    param([string]$TaskName)
+
+    if ([string]::IsNullOrWhiteSpace($TaskName)) { return 'Missing' }
+    try {
+        if ($null -eq $script:UiTaskSchedulerRoot) {
+            $script:UiTaskSchedulerService = New-Object -ComObject 'Schedule.Service'
+            $script:UiTaskSchedulerService.Connect()
+            $script:UiTaskSchedulerRoot = $script:UiTaskSchedulerService.GetFolder('\')
+        }
+        $task = $script:UiTaskSchedulerRoot.GetTask($TaskName)
+        if ($null -eq $task) { return 'Missing' }
+        switch ([int]$task.State) {
+            1 { return 'Disabled' }
+            2 { return 'Queued' }
+            3 { return 'Ready' }
+            4 { return 'Running' }
+            default { return 'Unknown' }
+        }
+    }
+    catch {
+        return 'Missing'
+    }
+}
+
 function Test-ManagerHasActiveTasks {
     param([string]$ConfigPath)
 
     $enabledNames = New-Object 'System.Collections.Generic.List[string]'
+    $activeTargetNames = New-Object 'System.Collections.Generic.List[string]'
     $allTargets = New-Object 'System.Collections.Generic.List[object]'
+    $runningTaskCount = 0
+
     if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         try {
             $cfg = Read-Utf8TextFile $ConfigPath | ConvertFrom-Json
+            $defaultPort = if ($null -ne $cfg.PSObject.Properties['defaults'] -and $null -ne $cfg.defaults -and $null -ne $cfg.defaults.PSObject.Properties['remoteProxyPort']) { [int]$cfg.defaults.remoteProxyPort } else { 17897 }
             foreach ($t in @($cfg.targets)) {
                 $name = [string]$t.name
                 if ([string]::IsNullOrWhiteSpace($name)) { continue }
                 $isEnabled = if ($null -ne $t.PSObject.Properties['enabled'] -and $null -ne $t.enabled) { [bool]$t.enabled } else { $true }
-                $port = if ($null -ne $t.PSObject.Properties['remoteProxyPort'] -and $null -ne $t.remoteProxyPort) { [int]$t.remoteProxyPort } else { 17897 }
-                [void]$allTargets.Add([pscustomobject]@{ Name = $name; Enabled = $isEnabled; RemotePort = $port })
+                $port = if ($null -ne $t.PSObject.Properties['remoteProxyPort'] -and $null -ne $t.remoteProxyPort) { [int]$t.remoteProxyPort } else { $defaultPort }
+                $safeName = [regex]::Replace($name, '[^A-Za-z0-9._-]', '-')
+                $taskName = if ($null -ne $t.PSObject.Properties['taskName'] -and -not [string]::IsNullOrWhiteSpace([string]$t.taskName)) { [string]$t.taskName } else { "ClashProxyTo-$safeName" }
+                $taskState = Get-UiTaskStateFast $taskName
+                $isRunning = $taskState -in @('Running', 'Queued')
+                if ($isRunning) { $runningTaskCount++ }
+                [void]$allTargets.Add([pscustomobject]@{
+                    Name = $name
+                    Enabled = $isEnabled
+                    TaskState = $taskState
+                    IsActive = ($isEnabled -or $isRunning)
+                    RemotePort = $port
+                })
                 if ($isEnabled) { [void]$enabledNames.Add($name) }
+                if ($isEnabled -or $isRunning) { [void]$activeTargetNames.Add($name) }
             }
         } catch {}
     }
-    $runningTaskCount = 0
-    try {
-        foreach ($task in @(Get-ScheduledTask -TaskName 'ClashProxyTo*' -ErrorAction SilentlyContinue)) {
-            if ([string]$task.State -in @('Running', 'Queued')) { $runningTaskCount++ }
-        }
-    } catch {}
-    $activeCount = [Math]::Max($enabledNames.Count, $runningTaskCount)
+
+    $activeCount = $activeTargetNames.Count
     return [pscustomobject]@{
         HasActive = ($activeCount -gt 0)
         ActiveCount = $activeCount
         EnabledTargets = $enabledNames.ToArray()
+        ActiveTargets = $activeTargetNames.ToArray()
         Targets = $allTargets.ToArray()
         RunningTaskCount = $runningTaskCount
     }
 }
 
 function Register-ManagerWindowClosed {
+    # Window closure leaves the tray host resident for the current Windows session;
+    # explicit exit is performed from the system tray menu.
     if ($null -eq $script:TrayState) { return }
-    $script:TrayState.PendingWindowCloseAt = [DateTime]::UtcNow.AddSeconds(3)
+    $script:TrayState.LastWindowClosedAt = [DateTime]::UtcNow
 }
 
 function Clear-ManagerWindowClosed {
     if ($null -eq $script:TrayState) { return }
-    $script:TrayState.PendingWindowCloseAt = $null
+    $script:TrayState.LastWindowClosedAt = $null
+}
+
+function Show-ManagerTrayNotification {
+    param(
+        [string]$Message,
+        [bool]$IsError = $false
+    )
+
+    if ($null -eq $script:TrayState -or $null -eq $script:TrayState.NotifyIcon -or [string]::IsNullOrWhiteSpace($Message)) {
+        return
+    }
+    try {
+        $title = if ($IsError) { $script:TrayState.Strings.ActionFailedTitle } else { $script:TrayState.Strings.AppTitle }
+        $icon = if ($IsError) { [System.Windows.Forms.ToolTipIcon]::Error } else { [System.Windows.Forms.ToolTipIcon]::Info }
+        $trimmed = if ($Message.Length -gt 220) { $Message.Substring(0, 217) + '...' } else { $Message }
+        $script:TrayState.NotifyIcon.ShowBalloonTip(4000, $title, $trimmed, $icon)
+    }
+    catch {}
 }
 
 function New-StyledTrayMenuItem {
@@ -556,6 +963,17 @@ function New-StyledTrayMenuItem {
     if ($null -ne $Image) { $item.Image = $Image; $item.ImageScaling = [System.Windows.Forms.ToolStripItemImageScaling]::None }
     if (-not [string]::IsNullOrWhiteSpace($Tag)) { $item.Tag = $Tag }
     return $item
+}
+
+function Clear-TrayDropDownItems {
+    param([System.Windows.Forms.ToolStripItemCollection]$Items)
+
+    if ($null -eq $Items) { return }
+    for ($idx = $Items.Count - 1; $idx -ge 0; $idx--) {
+        $oldItem = $Items[$idx]
+        $Items.RemoveAt($idx)
+        try { $oldItem.Dispose() } catch {}
+    }
 }
 
 function Initialize-ManagerTrayIcon {
@@ -605,15 +1023,17 @@ function Initialize-ManagerTrayIcon {
         $targetsMenu.DropDown.Padding = New-Object System.Windows.Forms.Padding(2, 6, 2, 6)
         $targetsMenu.DropDown.ShowCheckMargin = $false
         $sep2 = New-Object System.Windows.Forms.ToolStripSeparator
-        $stopAllItem = New-StyledTrayMenuItem $strings.StopAll $regularFont $glyphs.Stop '' $true
-        $exitItem = New-StyledTrayMenuItem $strings.Exit $regularFont $glyphs.Exit 'danger' $true
+        $disableAllItem = New-StyledTrayMenuItem $strings.DisableAll $regularFont $glyphs.Stop '' $true
+        $disableAndExitItem = New-StyledTrayMenuItem $strings.DisableAllAndExit $regularFont $glyphs.Stop 'danger' $true
+        $exitItem = New-StyledTrayMenuItem $strings.ExitIdle $regularFont $glyphs.Exit 'danger' $true
 
         [void]$menu.Items.Add($headerItem)
         [void]$menu.Items.Add($sep1)
         [void]$menu.Items.Add($openItem)
         [void]$menu.Items.Add($targetsMenu)
         [void]$menu.Items.Add($sep2)
-        [void]$menu.Items.Add($stopAllItem)
+        [void]$menu.Items.Add($disableAllItem)
+        [void]$menu.Items.Add($disableAndExitItem)
         [void]$menu.Items.Add($exitItem)
 
         $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
@@ -625,9 +1045,11 @@ function Initialize-ManagerTrayIcon {
         $script:TrayState = @{
             OpenRequested = $false
             ExitRequested = $false
-            StopAllRequested = $false
+            DisableAllRequested = $false
+            ExitAfterDisableAll = $false
+            WaitingForExitDrain = $false
             ToggleTarget = $null
-            PendingWindowCloseAt = $null
+            LastWindowClosedAt = $null
             ConfigPath = $ConfigPath
             IsDark = $isDark
             Strings = $strings
@@ -639,15 +1061,22 @@ function Initialize-ManagerTrayIcon {
             ContextMenu = $menu
             HeaderItem = $headerItem
             TargetsMenu = $targetsMenu
-            StopAllItem = $stopAllItem
+            DisableAllItem = $disableAllItem
+            DisableAndExitItem = $disableAndExitItem
+            ExitItem = $exitItem
             IconHandle = $iconGraphic.Handle
             IconObject = $iconGraphic.Icon
         }
 
         $openItem.Add_Click({ if ($null -ne $script:TrayState) { $script:TrayState.OpenRequested = $true } })
-        $stopAllItem.Add_Click({ if ($null -ne $script:TrayState) { $script:TrayState.StopAllRequested = $true } })
+        $disableAllItem.Add_Click({ if ($null -ne $script:TrayState) { $script:TrayState.DisableAllRequested = $true } })
+        $disableAndExitItem.Add_Click({
+            if ($null -ne $script:TrayState) {
+                $script:TrayState.DisableAllRequested = $true
+                $script:TrayState.ExitAfterDisableAll = $true
+            }
+        })
         $exitItem.Add_Click({ if ($null -ne $script:TrayState) { $script:TrayState.ExitRequested = $true } })
-        $notifyIcon.Add_DoubleClick({ if ($null -ne $script:TrayState) { $script:TrayState.OpenRequested = $true } })
         $notifyIcon.Add_MouseClick({
             param($sender, $eventArgs)
             if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $null -ne $script:TrayState) {
@@ -667,19 +1096,21 @@ function Initialize-ManagerTrayIcon {
             $active = Test-ManagerHasActiveTasks -ConfigPath $script:TrayState.ConfigPath
             $script:TrayState.HeaderItem.Text = if ($active.HasActive) { $script:TrayState.Strings.HeaderActiveFmt -f $active.ActiveCount } else { $script:TrayState.Strings.HeaderIdle }
             $script:TrayState.HeaderItem.Image = if ($active.HasActive) { $script:TrayState.Glyphs.DotActive } else { $script:TrayState.Glyphs.DotIdle }
-            $script:TrayState.StopAllItem.Visible = $active.HasActive
+            $script:TrayState.DisableAllItem.Visible = $active.HasActive
+            $script:TrayState.DisableAndExitItem.Visible = $active.HasActive
+            $script:TrayState.ExitItem.Text = if ($active.HasActive) { $script:TrayState.Strings.ExitKeepTunnels } else { $script:TrayState.Strings.ExitIdle }
 
             $sub = $script:TrayState.TargetsMenu.DropDownItems
-            $sub.Clear()
+            Clear-TrayDropDownItems -Items $sub
             if (@($active.Targets).Count -eq 0) {
                 [void]$sub.Add((New-StyledTrayMenuItem $script:TrayState.Strings.NoTargets $script:TrayState.RegularFont $null '' $false))
             }
             else {
                 foreach ($t in @($active.Targets)) {
                     $label = "$($t.Name)  :$($t.RemotePort)"
-                    $glyph = if ($t.Enabled) { $script:TrayState.Glyphs.DotActive } else { $script:TrayState.Glyphs.DotIdle }
+                    $glyph = if ($t.IsActive) { $script:TrayState.Glyphs.DotActive } else { $script:TrayState.Glyphs.DotIdle }
                     $ti = New-StyledTrayMenuItem $label $script:TrayState.RegularFont $glyph '' $true
-                    $ti.Tag = [pscustomobject]@{ Name = $t.Name; NextCommand = $(if ($t.Enabled) { 'disable' } else { 'enable' }) }
+                    $ti.Tag = [pscustomobject]@{ Name = $t.Name; NextCommand = $(if ($t.IsActive) { 'disable' } else { 'enable' }) }
                     $ti.Add_Click({
                         param($itemSender, $clickArgs)
                         if ($null -ne $script:TrayState -and $null -ne $itemSender.Tag) {
@@ -708,40 +1139,77 @@ function Invoke-ManagerTrayPump {
 
     if ($script:TrayState.OpenRequested) {
         $script:TrayState.OpenRequested = $false
-        $script:TrayState.PendingWindowCloseAt = $null
         if (-not (Show-ExistingManagerWindow)) { Open-ManagerBrowser -Url $Url }
     }
 
     if ($null -ne $script:TrayState.ToggleTarget) {
         $toggle = $script:TrayState.ToggleTarget
         $script:TrayState.ToggleTarget = $null
-        try { [void](& $ManagerPath $toggle.NextCommand -Name $toggle.Name -Config $ConfigPath -Confirm:$false *>&1) } catch {}
-    }
-
-    if ($script:TrayState.StopAllRequested) {
-        $script:TrayState.StopAllRequested = $false
-        $active = Test-ManagerHasActiveTasks -ConfigPath $ConfigPath
-        foreach ($targetName in @($active.EnabledTargets)) {
-            try { [void](& $ManagerPath 'disable' -Name $targetName -Config $ConfigPath -Confirm:$false *>&1) } catch {}
+        if ($null -ne (Get-Command Enqueue-TrayTargetAction -ErrorAction SilentlyContinue)) {
+            Enqueue-TrayTargetAction -Command $toggle.NextCommand -TargetName $toggle.Name
+        }
+        else {
+            try { [void](& $ManagerPath $toggle.NextCommand -Name $toggle.Name -Config $ConfigPath -Confirm:$false -Json) }
+            catch { Show-ManagerTrayNotification -Message $_.Exception.Message -IsError $true }
         }
     }
 
-    if ($null -ne $script:TrayState.PendingWindowCloseAt -and [DateTime]::UtcNow -ge $script:TrayState.PendingWindowCloseAt) {
-        $script:TrayState.PendingWindowCloseAt = $null
+    if ($script:TrayState.DisableAllRequested) {
+        $script:TrayState.DisableAllRequested = $false
+        $exitAfter = [bool]$script:TrayState.ExitAfterDisableAll
+        $script:TrayState.ExitAfterDisableAll = $false
         $active = Test-ManagerHasActiveTasks -ConfigPath $ConfigPath
-        if (-not $active.HasActive) {
-            $script:TrayState.ExitRequested = $true
+        if (@($active.ActiveTargets).Count -eq 0) {
+            if ($exitAfter) { $script:TrayState.ExitRequested = $true }
+        }
+        elseif ($null -ne (Get-Command Enqueue-TrayTargetAction -ErrorAction SilentlyContinue)) {
+            foreach ($targetName in @($active.ActiveTargets)) {
+                Enqueue-TrayTargetAction -Command 'disable' -TargetName $targetName
+            }
+            if ($exitAfter) { $script:TrayState.WaitingForExitDrain = $true }
+        }
+        else {
+            foreach ($targetName in @($active.ActiveTargets)) {
+                try { [void](& $ManagerPath 'disable' -Name $targetName -Config $ConfigPath -Confirm:$false -Json) }
+                catch { Show-ManagerTrayNotification -Message $_.Exception.Message -IsError $true }
+            }
+            if ($exitAfter) { $script:TrayState.ExitRequested = $true }
         }
     }
 
-    if ($script:TrayState.ExitRequested) {
+    if ($script:TrayState.ExitRequested -or $script:TrayState.WaitingForExitDrain) {
+        $busy = $null -ne (Get-Command Test-BridgeMutationsInFlight -ErrorAction SilentlyContinue) -and (Test-BridgeMutationsInFlight)
+        if ($busy) {
+            $script:TrayState.ExitRequested = $false
+            if (-not $script:TrayState.WaitingForExitDrain) {
+                $script:TrayState.WaitingForExitDrain = $true
+                Show-ManagerTrayNotification -Message 'Waiting for the current operation to finish before exiting...' -IsError $false
+            }
+            return 'continue'
+        }
+        $script:TrayState.WaitingForExitDrain = $false
+        $script:TrayState.ExitRequested = $true
         return 'exit'
     }
     return 'continue'
 }
 
 function Dispose-ManagerTrayIcon {
+    if ($null -ne $script:UiTaskSchedulerRoot -and [Runtime.InteropServices.Marshal]::IsComObject($script:UiTaskSchedulerRoot)) {
+        try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($script:UiTaskSchedulerRoot) } catch {}
+    }
+    if ($null -ne $script:UiTaskSchedulerService -and [Runtime.InteropServices.Marshal]::IsComObject($script:UiTaskSchedulerService)) {
+        try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($script:UiTaskSchedulerService) } catch {}
+    }
+    $script:UiTaskSchedulerRoot = $null
+    $script:UiTaskSchedulerService = $null
+
     if ($null -eq $script:TrayState) { return }
+    try {
+        if ($null -ne $script:TrayState.TargetsMenu) {
+            Clear-TrayDropDownItems -Items $script:TrayState.TargetsMenu.DropDownItems
+        }
+    } catch {}
     try {
         if ($null -ne $script:TrayState.NotifyIcon) {
             $script:TrayState.NotifyIcon.Visible = $false
@@ -753,7 +1221,7 @@ function Dispose-ManagerTrayIcon {
         try { if ($null -ne $script:TrayState[$fontKey]) { $script:TrayState[$fontKey].Dispose() } } catch {}
     }
     if ($null -ne $script:TrayState.Glyphs) {
-        foreach ($bmp in @($script:TrayState.Glyphs.Values)) { try { $bmp.Dispose() } catch {} }
+        foreach ($entry in $script:TrayState.Glyphs.GetEnumerator()) { try { $entry.Value.Dispose() } catch {} }
     }
     try { if ($null -ne $script:TrayState.IconObject) { $script:TrayState.IconObject.Dispose() } } catch {}
     try { if ($null -ne $script:TrayState.IconHandle) { Remove-NativeIconHandle $script:TrayState.IconHandle } } catch {}

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { demoState, newTargetId, normalizeState, targetToForm } from './manager-state'
+import {
+  demoState,
+  getTargetToggleCommand,
+  isTargetActivelyRunning,
+  newTargetId,
+  normalizeState,
+  targetToForm,
+} from './manager-state'
 import type { ManagerState, Target } from './types'
 
 describe('normalizeState', () => {
@@ -55,19 +62,41 @@ describe('normalizeState', () => {
   })
 })
 
-describe('target forms', () => {
+describe('target forms and toggle state', () => {
+  const baseTarget: Target = {
+    id: 'tgt-existing', name: 'edge', host: 'host', user: 'user', destination: 'user@host',
+    task: 'Task', taskState: 'Disabled', enabled: false, ssh: 'UNKNOWN', proxy: 'BLOCKED',
+    remotePort: 18000, sshPort: 2200, identityFile: 'identity', identityManaged: false,
+    noProxyExtra: ['one.example', 'two.example'],
+  }
+
   it('maps a target without losing editable values', () => {
-    const target = {
-      id: 'tgt-existing', name: 'edge', host: 'host', user: 'user', destination: 'user@host',
-      task: 'Task', taskState: 'Disabled', enabled: false, ssh: 'UNKNOWN', proxy: 'BLOCKED',
-      remotePort: 18000, sshPort: 2200, identityFile: 'identity', identityManaged: false,
-      noProxyExtra: ['one.example', 'two.example'],
-    } satisfies Target
-    expect(targetToForm(target)).toEqual({
+    expect(targetToForm(baseTarget)).toEqual({
       id: 'tgt-existing', name: 'edge', host: 'host', user: 'user', sshPort: 2200,
       identityFile: 'identity', remoteProxyPort: 18000, taskName: 'Task',
       noProxyExtra: 'one.example, two.example',
     })
+  })
+
+  it('routes enabled targets with stopped Ready/Disabled tasks to enable instead of disable', () => {
+    expect(isTargetActivelyRunning(baseTarget)).toBe(false)
+    expect(getTargetToggleCommand(baseTarget)).toBe('enable')
+
+    const runningTarget: Target = { ...baseTarget, enabled: true, taskState: 'Running' }
+    expect(isTargetActivelyRunning(runningTarget)).toBe(true)
+    expect(getTargetToggleCommand(runningTarget)).toBe('disable')
+
+    const stoppedReadyTarget: Target = { ...baseTarget, enabled: true, taskState: 'Ready' }
+    expect(isTargetActivelyRunning(stoppedReadyTarget)).toBe(false)
+    expect(getTargetToggleCommand(stoppedReadyTarget)).toBe('enable')
+
+    const stoppedDisabledTarget: Target = { ...baseTarget, enabled: true, taskState: 'Disabled' }
+    expect(isTargetActivelyRunning(stoppedDisabledTarget)).toBe(false)
+    expect(getTargetToggleCommand(stoppedDisabledTarget)).toBe('enable')
+
+    const unknownEnabledTarget: Target = { ...baseTarget, enabled: true, taskState: 'Unknown' }
+    expect(isTargetActivelyRunning(unknownEnabledTarget)).toBe(true)
+    expect(getTargetToggleCommand(unknownEnabledTarget)).toBe('disable')
   })
 
   it('creates a schema-compatible id for a new target', () => {

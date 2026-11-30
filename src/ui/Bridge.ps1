@@ -1,0 +1,942 @@
+# Local state snapshot assembly and non-blocking async CLI subprocess scheduler for the React UI host.
+
+if ($null -eq (Get-Variable -Name Utf8Encoding -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:Utf8Encoding) {
+    $script:Utf8Encoding = New-Object System.Text.UTF8Encoding($false)
+}
+if ($null -eq (Get-Variable -Name LogEntries -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:LogEntries) {
+    $script:LogEntries = New-Object 'System.Collections.Generic.List[object]'
+}
+if ($null -eq (Get-Variable -Name SshBootstrapProcesses -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:SshBootstrapProcesses) {
+    $script:SshBootstrapProcesses = @{}
+}
+$script:PendingStateContexts = New-Object 'System.Collections.Generic.List[object]'
+$script:ActiveStateJob = $null
+$script:StateEpoch = 0
+$script:MutationQueue = New-Object 'System.Collections.Generic.Queue[object]'
+$script:ActiveMutationJob = $null
+$script:ActiveUpdateJobs = New-Object 'System.Collections.Generic.List[object]'
+
+function Get-PropertyValue {
+    param([AllowNull()]$Object, [string]$Name, $DefaultValue = $null)
+    if ($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name) {
+        return $Object.$Name
+    }
+    return $DefaultValue
+}
+
+function Add-WebLog {
+    param(
+        [string]$Message,
+        [ValidateSet('default', 'success', 'warning', 'error')]
+        [string]$Tone = 'default'
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Message)) { return }
+    $cleanMessage = [regex]::Replace($Message, ([string][char]27) + '\[[0-?]*[ -/]*[@-~]', '')
+    [void]$script:LogEntries.Insert(0, [pscustomobject]@{
+        id = [Guid]::NewGuid().ToString('N')
+        time = Get-Date -Format 'HH:mm:ss'
+        message = $cleanMessage.Trim()
+        tone = $Tone
+    })
+    while ($script:LogEntries.Count -gt 12) {
+        $script:LogEntries.RemoveAt($script:LogEntries.Count - 1)
+    }
+}
+
+function Read-WebConfig {
+    $fallback = [pscustomobject]@{
+        version = 1
+        proxy = [pscustomobject]@{ localHost = '127.0.0.1'; localPort = 7897 }
+        defaults = [pscustomobject]@{ sshPort = 22; identityFile = '~/.ssh/id_ed25519'; remoteProxyPort = 17897; noProxyExtra = @() }
+        targets = @()
+    }
+    if ([string]::IsNullOrWhiteSpace($script:Config) -or -not (Test-Path -LiteralPath $script:Config -PathType Leaf)) {
+        return $fallback
+    }
+    try {
+        $raw = Read-Utf8TextFile $script:Config
+        if (-not $raw.TrimStart().StartsWith('{')) { return $fallback }
+        return ($raw | ConvertFrom-Json)
+    }
+    catch {
+        return $fallback
+    }
+}
+
+function Test-WebTargetManagedIdentity {
+    param(
+        [string]$TargetId,
+        [string]$IdentityFile
+    )
+
+    if ($TargetId -notmatch '^tgt-[0-9a-f]{32}$' -or [string]::IsNullOrWhiteSpace($IdentityFile)) {
+        return $false
+    }
+    try {
+        $actual = (Resolve-ManagerPath -Path $IdentityFile).ToUpperInvariant()
+        $candidateRoots = @()
+        if (-not [string]::IsNullOrWhiteSpace($script:Config)) {
+            $candidateRoots += (Join-Path (Split-Path -Parent (Resolve-ManagerPath -Path $script:Config)) 'keys')
+        }
+        $candidateRoots += (Join-Path (Split-Path -Parent (Get-DefaultConfigPath)) 'keys')
+        foreach ($root in ($candidateRoots | Select-Object -Unique)) {
+            $expected = (Resolve-ManagerPath -Path (Join-Path $root "$TargetId.ed25519")).ToUpperInvariant()
+            if ([string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+        return $false
+    }
+    catch {
+        return $false
+    }
+}
+
+function Invoke-ManagerCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Command,
+        [hashtable]$Parameters = @{}
+    )
+
+    if (-not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) {
+        throw "Manager script was not found: $script:ManagerPath"
+    }
+    $invokeParameters = @{ Config = $script:Config; Confirm = $false; ThrowOnFailure = $true }
+    foreach ($key in $Parameters.Keys) {
+        $value = $Parameters[$key]
+        if ($null -eq $value) { continue }
+        $invokeParameters[$key] = $value
+    }
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $rawRecords = @(& $script:ManagerPath $Command @invokeParameters 2>&1)
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    $records = @(
+        $rawRecords | Where-Object {
+            $_ -isnot [System.Management.Automation.ProgressRecord] -and
+            $_ -isnot [System.Management.Automation.ErrorRecord] -and
+            $_ -isnot [System.Management.Automation.WarningRecord]
+        }
+    )
+    $text = (@($records | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Trim()
+    if ($records.Count -gt 0 -and [string]::IsNullOrWhiteSpace($text)) {
+        throw "$Command returned no output"
+    }
+    return $text
+}
+
+function Invoke-ManagerJson {
+    param(
+        [string]$Command,
+        [hashtable]$Parameters = @{}
+    )
+
+    $Parameters.Json = $true
+    $text = Invoke-ManagerCommand $Command $Parameters
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw "$Command returned no JSON result"
+    }
+    try {
+        return ($text | ConvertFrom-Json)
+    }
+    catch {
+        throw "$Command returned invalid JSON: $text"
+    }
+}
+
+function ConvertTo-StatusLookupMap {
+    param($StatusPayload)
+
+    $map = @{}
+    if ($null -eq $StatusPayload) { return $map }
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in @($StatusPayload)) {
+        if ($entry -is [System.Array]) {
+            foreach ($nested in $entry) { [void]$items.Add($nested) }
+        }
+        elseif ($null -ne $entry) {
+            [void]$items.Add($entry)
+        }
+    }
+    foreach ($item in $items) {
+        $name = [string](Get-PropertyValue $item 'Name' '')
+        if (-not [string]::IsNullOrWhiteSpace($name)) {
+            $map[$name] = $item
+        }
+    }
+    return $map
+}
+
+function Build-LiveStatePayload {
+    param(
+        $Config,
+        $ConfigError,
+        [hashtable]$StatusMap
+    )
+
+    $proxy = Get-PropertyValue $Config 'proxy' ([pscustomobject]@{ localHost = '127.0.0.1'; localPort = 7897 })
+    $localHost = [string](Get-PropertyValue $proxy 'localHost' '127.0.0.1')
+    $localPort = [int](Get-PropertyValue $proxy 'localPort' 7897)
+    $defaults = Get-PropertyValue $Config 'defaults' ([pscustomobject]@{ sshPort = 22; identityFile = '~/.ssh/id_ed25519'; remoteProxyPort = 17897; noProxyExtra = @() })
+
+    $targets = foreach ($rawTarget in @($Config.targets)) {
+        $name = [string](Get-PropertyValue $rawTarget 'name' '')
+        $targetId = [string](Get-PropertyValue $rawTarget 'id' (Get-LegacyTargetId $name))
+        $hostName = [string](Get-PropertyValue $rawTarget 'host' '')
+        $userName = [string](Get-PropertyValue $rawTarget 'user' '')
+        $safeTaskDefault = 'ClashProxyTo-' + [regex]::Replace($name, '[^A-Za-z0-9._-]', '-')
+        $taskName = [string](Get-PropertyValue $rawTarget 'taskName' $safeTaskDefault)
+        $enabled = [bool](Get-PropertyValue $rawTarget 'enabled' $true)
+        $sshPort = [int](Get-PropertyValue $rawTarget 'sshPort' (Get-PropertyValue $defaults 'sshPort' 22))
+        $identityFile = [string](Get-PropertyValue $rawTarget 'identityFile' (Get-PropertyValue $defaults 'identityFile' '~/.ssh/id_ed25519'))
+        $inferredManaged = Test-WebTargetManagedIdentity -TargetId $targetId -IdentityFile $identityFile
+        $identityManaged = [bool](Get-PropertyValue $rawTarget 'identityManaged' $inferredManaged)
+        $remoteProxyPort = [int](Get-PropertyValue $rawTarget 'remoteProxyPort' (Get-PropertyValue $defaults 'remoteProxyPort' 17897))
+        $status = if ($null -ne $StatusMap -and $StatusMap.ContainsKey($name)) { $StatusMap[$name] } else { $null }
+        $defaultTaskState = if ($null -ne (Get-Command Get-UiTaskStateFast -ErrorAction SilentlyContinue)) {
+            $fastState = Get-UiTaskStateFast $taskName
+            if ($fastState -ne 'Missing') { $fastState } elseif ($enabled) { 'Unknown' } else { 'Disabled' }
+        }
+        elseif ($enabled) { 'Unknown' } else { 'Disabled' }
+        $defaultProxyState = if ($enabled) { 'UNKNOWN' } else { 'DISABLED' }
+        $noProxyExtra = @(
+            (Get-PropertyValue $rawTarget 'noProxyExtra' (Get-PropertyValue $defaults 'noProxyExtra' @())) |
+                Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) }
+        )
+        [ordered]@{
+            id = $targetId
+            name = $name
+            host = $hostName
+            user = $userName
+            destination = [string](Get-PropertyValue $status 'Destination' "$userName@$hostName")
+            task = $taskName
+            taskState = [string](Get-PropertyValue $status 'TaskState' $defaultTaskState)
+            enabled = $enabled
+            ssh = [string](Get-PropertyValue $status 'SSH' 'UNKNOWN')
+            proxy = [string](Get-PropertyValue $status 'Proxy' $defaultProxyState)
+            remotePort = $remoteProxyPort
+            sshPort = $sshPort
+            identityFile = $identityFile
+            identityManaged = $identityManaged
+            noProxyExtra = $noProxyExtra
+            checkedAt = [string](Get-PropertyValue $status 'CheckedAt' '')
+            durationMs = [int](Get-PropertyValue $status 'DurationMs' 0)
+        }
+    }
+
+    $state = [ordered]@{
+        mode = 'live'
+        configPath = $script:Config
+        localProxy = [ordered]@{
+            host = $localHost
+            port = $localPort
+            up = Test-LocalTcpEndpoint -HostName $localHost -Port $localPort -TimeoutMilliseconds 600
+        }
+        targets = @($targets | ForEach-Object { $_ })
+        logs = @($script:LogEntries | ForEach-Object { $_ })
+        checkedAt = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    if ($null -ne $ConfigError) {
+        $state.configError = $ConfigError
+    }
+    return $state
+}
+
+function Get-LiveState {
+    $config = Read-WebConfig
+    $configError = Get-ManagerConfigValidationState -ConfigPath $script:Config -ManagerPath $script:ManagerPath
+    $statusMap = @{}
+    if ($null -eq $configError -and @($config.targets).Count -gt 0) {
+        try {
+            $statusMap = ConvertTo-StatusLookupMap (Invoke-ManagerJson 'status')
+        }
+        catch {
+            Add-WebLog "Status refresh could not complete: $($_.Exception.Message)" 'warning'
+        }
+    }
+    return Build-LiveStatePayload -Config $config -ConfigError $configError -StatusMap $statusMap
+}
+
+function Get-TargetCommandParameters {
+    param($Target)
+
+    $parameters = @{ Name = [string](Get-PropertyValue $Target 'name' '') }
+    foreach ($mapping in @(
+        @('id', 'TargetId'),
+        @('host', 'RemoteHost'),
+        @('user', 'RemoteUser'),
+        @('sshPort', 'SshPort'),
+        @('identityFile', 'IdentityFile'),
+        @('remoteProxyPort', 'RemoteProxyPort'),
+        @('taskName', 'TaskName')
+    )) {
+        $value = Get-PropertyValue $Target $mapping[0] $null
+        if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) {
+            $parameters[$mapping[1]] = $value
+        }
+    }
+    if ($null -ne $Target -and $null -ne $Target.PSObject.Properties['noProxyExtra']) {
+        $extra = [string](Get-PropertyValue $Target 'noProxyExtra' '')
+        $parameters.NoProxyExtra = @($extra -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
+    return $parameters
+}
+
+function Start-InteractiveBootstrap {
+    param($Target)
+
+    $idKey = [string](Get-PropertyValue $Target 'id' '')
+    $connKey = '{0}@{1}:{2}' -f `
+        ([string](Get-PropertyValue $Target 'user' '')).Trim().ToLowerInvariant(), `
+        ([string](Get-PropertyValue $Target 'host' '')).Trim().ToLowerInvariant(), `
+        ([int](Get-PropertyValue $Target 'sshPort' 22))
+
+    foreach ($candidateKey in @($idKey, $connKey)) {
+        if ([string]::IsNullOrWhiteSpace($candidateKey)) { continue }
+        $existingProcess = Get-TrackedUiProcess -Registry $script:SshBootstrapProcesses -Key $candidateKey
+        if ($null -ne $existingProcess) {
+            [void](Show-UiProcessWindow -Process $existingProcess -WindowTitles @('Clash SSH Proxy - SSH key setup'))
+            return [pscustomobject]@{ Started = $false; AlreadyRunning = $true }
+        }
+    }
+
+    $process = Start-InteractiveSshBootstrapProcess `
+        -ManagerPath $script:ManagerPath `
+        -Config $script:Config `
+        -Parameters (Get-TargetCommandParameters $Target) `
+        -WorkingDirectory $script:RepositoryRoot
+    if (-not [string]::IsNullOrWhiteSpace($idKey)) {
+        $script:SshBootstrapProcesses[$idKey] = $process
+    }
+    $script:SshBootstrapProcesses[$connKey] = $process
+    return [pscustomobject]@{ Started = $true; AlreadyRunning = $false }
+}
+
+function Invoke-ApiAction {
+    param($Body)
+
+    $command = [string](Get-PropertyValue $Body 'command' '')
+    $target = Get-PropertyValue $Body 'target' $null
+    $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
+    $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
+    if ($command -notin @('status', 'add', 'update', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
+        throw "Unsupported manager action: $command"
+    }
+    if ($command -eq 'status') {
+        Add-WebLog 'Health check requested.'
+        return [ordered]@{ ok = $true; message = 'Health check completed.' }
+    }
+    if ($null -eq $target) {
+        throw "Action '$command' requires a target."
+    }
+    $parameters = Get-TargetCommandParameters $target
+    if ($command -eq 'bootstrap-key') {
+        $bootstrapIdentityFile = [string](Get-PropertyValue $Body 'bootstrapIdentityFile' '')
+        if (-not [string]::IsNullOrWhiteSpace($bootstrapIdentityFile)) {
+            $parameters.BootstrapIdentityFile = Assert-UiBootstrapIdentityPath $bootstrapIdentityFile
+            $result = Invoke-ManagerJson 'bootstrap-key' $parameters
+            Add-WebLog "Deployed dedicated SSH key for $($parameters.Name) using an existing key." 'success'
+            return [ordered]@{
+                ok = $true
+                message = [string](Get-PropertyValue $result 'message' 'Dedicated SSH key deployed.')
+                ready = $true
+                alreadyRunning = $false
+            }
+        }
+        $launch = Start-InteractiveBootstrap $target
+        if ($launch.AlreadyRunning) {
+            Add-WebLog "The interactive SSH key setup window for $($parameters.Name) is already open." 'warning'
+            return [ordered]@{ ok = $true; message = 'Interactive SSH setup is already open.'; alreadyRunning = $true }
+        }
+        Add-WebLog "Opened an interactive SSH key setup window for $($parameters.Name)." 'success'
+        return [ordered]@{ ok = $true; message = 'Interactive SSH setup opened.'; alreadyRunning = $false }
+    }
+    if ($command -eq 'prepare-ssh') {
+        $readiness = Invoke-ManagerJson 'prepare-ssh' $parameters
+        Add-WebLog "SSH readiness checked for $($parameters.Name)." 'success'
+        return [ordered]@{
+            ok = $true
+            message = 'SSH readiness checked.'
+            ready = [bool](Get-PropertyValue $readiness 'Ready' $false)
+            interactionRequired = [bool](Get-PropertyValue $readiness 'InteractionRequired' $false)
+            identityCreated = [bool](Get-PropertyValue $readiness 'IdentityCreated' $false)
+            publicKeyUpdated = [bool](Get-PropertyValue $readiness 'PublicKeyUpdated' $false)
+        }
+    }
+    if ($command -eq 'remove') {
+        if ($deleteIdentityFile) { $parameters.DeleteIdentityFile = $true }
+        if ($skipRemoteUninstall) { $parameters.SkipRemoteUninstall = $true }
+    }
+    $output = Invoke-ManagerCommand $command $parameters
+    $message = if ([string]::IsNullOrWhiteSpace($output)) { "$command completed." } else { $output }
+    $tone = if ($command -eq 'remove') { 'warning' } else { 'success' }
+    Add-WebLog $message $tone
+    return [ordered]@{ ok = $true; message = $message }
+}
+
+function Get-HostPowerShellExecutable {
+    try {
+        $selfPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+        if (-not [string]::IsNullOrWhiteSpace($selfPath) -and (Test-Path -LiteralPath $selfPath -PathType Leaf)) {
+            return $selfPath
+        }
+    }
+    catch {}
+    return (Get-Command powershell.exe -ErrorAction Stop).Source
+}
+
+function Start-EncodedPowerShellSubprocess {
+    param([string]$ScriptSource)
+
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptSource))
+    $args = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = Get-HostPowerShellExecutable
+    $startInfo.Arguments = ($args | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
+    $startInfo.WorkingDirectory = $script:RepositoryRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = $script:Utf8Encoding
+    $startInfo.StandardErrorEncoding = $script:Utf8Encoding
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        $process.Dispose()
+        throw 'Unable to start background PowerShell worker.'
+    }
+    $process.StandardInput.Close()
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    return [pscustomobject]@{
+        Process = $process
+        StdoutTask = $stdoutTask
+        StderrTask = $stderrTask
+        StartedAt = [Diagnostics.Stopwatch]::StartNew()
+    }
+}
+
+function Start-CliJsonSubprocess {
+    param(
+        [string]$Command,
+        [hashtable]$Parameters = @{}
+    )
+
+    $payload = [ordered]@{
+        managerPath = $script:ManagerPath
+        config = $script:Config
+        command = $Command
+        parameters = $Parameters
+    }
+    $payloadBase64 = [Convert]::ToBase64String($script:Utf8Encoding.GetBytes(($payload | ConvertTo-Json -Depth 8 -Compress)))
+    $workerScript = @"
+`$ErrorActionPreference = 'Stop'
+`$utf8 = New-Object System.Text.UTF8Encoding(`$false)
+`$OutputEncoding = `$utf8
+try { [Console]::OutputEncoding = `$utf8 } catch {}
+`$payloadJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payloadBase64'))
+`$payload = `$payloadJson | ConvertFrom-Json
+`$invokeParams = @{ Config = [string]`$payload.config; Confirm = `$false; Json = `$true }
+if (`$null -ne `$payload.parameters) {
+    foreach (`$prop in `$payload.parameters.PSObject.Properties) {
+        if (`$prop.Name -eq 'NoProxyExtra') {
+            `$invokeParams['NoProxyExtra'] = [string[]]@(`$prop.Value | ForEach-Object { [string]`$_ })
+        }
+        elseif (`$prop.Value -is [bool]) {
+            if ([bool]`$prop.Value) { `$invokeParams[`$prop.Name] = `$true }
+        }
+        elseif (`$null -ne `$prop.Value) {
+            `$invokeParams[`$prop.Name] = `$prop.Value
+        }
+    }
+}
+`$global:LASTEXITCODE = 0
+& ([string]`$payload.managerPath) ([string]`$payload.command) @invokeParams
+if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }
+exit 0
+"@
+    return Start-EncodedPowerShellSubprocess -ScriptSource $workerScript
+}
+
+function Start-UpdateCheckSubprocess {
+    param([bool]$Force)
+
+    $commonPath = Join-Path $script:RepositoryRoot 'src/Common.ps1'
+    $updateModulePath = Join-Path $script:UiModuleRoot 'UpdateCheck.ps1'
+    $payload = [ordered]@{
+        commonPath = $commonPath
+        updateModulePath = $updateModulePath
+        configPath = $script:Config
+        repoRoot = $script:RepositoryRoot
+        force = $Force
+    }
+    $payloadBase64 = [Convert]::ToBase64String($script:Utf8Encoding.GetBytes(($payload | ConvertTo-Json -Depth 4 -Compress)))
+    $workerScript = @"
+`$ErrorActionPreference = 'Stop'
+`$utf8 = New-Object System.Text.UTF8Encoding(`$false)
+`$OutputEncoding = `$utf8
+try { [Console]::OutputEncoding = `$utf8 } catch {}
+`$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payloadBase64')) | ConvertFrom-Json
+. ([string]`$payload.commonPath)
+. ([string]`$payload.updateModulePath)
+`$status = Get-ManagerUpdateStatus -ConfigPath ([string]`$payload.configPath) -RepositoryRoot ([string]`$payload.repoRoot) -Force:([bool]`$payload.force)
+ConvertTo-Json -InputObject `$status -Depth 6 -Compress
+"@
+    return Start-EncodedPowerShellSubprocess -ScriptSource $workerScript
+}
+
+function Start-NewActiveStateJob {
+    $worker = Start-CliJsonSubprocess -Command 'status'
+    $worker | Add-Member -NotePropertyName 'StateEpoch' -NotePropertyValue $script:StateEpoch -Force
+    return $worker
+}
+
+function Request-LiveStateAsync {
+    param([System.Net.HttpListenerContext]$Context)
+
+    $config = Read-WebConfig
+    $configError = Get-ManagerConfigValidationState -ConfigPath $script:Config -ManagerPath $script:ManagerPath
+    if ($null -ne $configError -or @($config.targets).Count -eq 0 -or -not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) {
+        Write-JsonResponse $Context 200 (Build-LiveStatePayload -Config $config -ConfigError $configError -StatusMap @{})
+        return
+    }
+
+    [void]$script:PendingStateContexts.Add($Context)
+    if ($null -eq $script:ActiveStateJob -and -not (Test-BridgeMutationsInFlight)) {
+        try {
+            $script:ActiveStateJob = Start-NewActiveStateJob
+        }
+        catch {
+            $script:PendingStateContexts.Clear()
+            Add-WebLog "Status refresh could not start: $($_.Exception.Message)" 'warning'
+            Write-JsonResponse $Context 200 (Build-LiveStatePayload -Config $config -ConfigError $null -StatusMap @{})
+        }
+    }
+}
+
+function Request-UpdateStatusAsync {
+    param(
+        [System.Net.HttpListenerContext]$Context,
+        [bool]$Force,
+        [bool]$SkipNetwork
+    )
+
+    if ($SkipNetwork -or (-not $Force -and (Test-ManagerUpdateCacheFresh -ConfigPath $script:Config))) {
+        $fastResult = Get-ManagerUpdateStatus -ConfigPath $script:Config -Force:$Force -SkipNetwork:$SkipNetwork
+        Write-JsonResponse $Context 200 $fastResult
+        return
+    }
+
+    try {
+        $worker = Start-UpdateCheckSubprocess -Force $Force
+        [void]$script:ActiveUpdateJobs.Add([pscustomobject]@{
+            Context = $Context
+            Force = $Force
+            Worker = $worker
+        })
+    }
+    catch {
+        $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+        $fallback.checkFailed = $Force
+        Write-JsonResponse $Context 200 $fallback
+    }
+}
+
+function Request-ApiActionAsync {
+    param(
+        [System.Net.HttpListenerContext]$Context,
+        $Body
+    )
+
+    $command = [string](Get-PropertyValue $Body 'command' '')
+    $target = Get-PropertyValue $Body 'target' $null
+    $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
+    $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
+
+    if ($command -notin @('status', 'add', 'update', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
+        Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_COMMAND'; error = "Unsupported manager action: $command" })
+        return
+    }
+    if ($command -eq 'status') {
+        Add-WebLog 'Health check requested.'
+        Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; message = 'Health check completed.' })
+        return
+    }
+    if ($null -eq $target) {
+        Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_REQUEST'; error = "Action '$command' requires a target." })
+        return
+    }
+
+    $parameters = Get-TargetCommandParameters $target
+    if ($command -eq 'bootstrap-key') {
+        $bootstrapIdentityFile = [string](Get-PropertyValue $Body 'bootstrapIdentityFile' '')
+        if ([string]::IsNullOrWhiteSpace($bootstrapIdentityFile)) {
+            try {
+                Write-JsonResponse $Context 200 (Invoke-ApiAction $Body)
+            }
+            catch {
+                Add-WebLog $_.Exception.Message 'error'
+                Write-JsonResponse $Context 500 (ConvertTo-ManagerApiError $_.Exception)
+            }
+            return
+        }
+        try {
+            $parameters.BootstrapIdentityFile = Assert-UiBootstrapIdentityPath $bootstrapIdentityFile
+        }
+        catch {
+            Add-WebLog $_.Exception.Message 'error'
+            Write-JsonResponse $Context 500 (ConvertTo-ManagerApiError $_.Exception)
+            return
+        }
+    }
+    if ($command -eq 'remove') {
+        if ($deleteIdentityFile) { $parameters.DeleteIdentityFile = $true }
+        if ($skipRemoteUninstall) { $parameters.SkipRemoteUninstall = $true }
+    }
+
+    $script:StateEpoch++
+    $script:MutationQueue.Enqueue([pscustomobject]@{
+        Source = 'http'
+        Context = $Context
+        Command = $command
+        TargetName = [string]$parameters.Name
+        Parameters = $parameters
+    })
+}
+
+function Enqueue-TrayTargetAction {
+    param(
+        [string]$Command,
+        [string]$TargetName
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TargetName)) { return }
+    $script:StateEpoch++
+    $script:MutationQueue.Enqueue([pscustomobject]@{
+        Source = 'tray'
+        Context = $null
+        Command = $Command
+        TargetName = $TargetName
+        Parameters = @{ Name = $TargetName }
+    })
+}
+
+function Start-StartupReconciliationIfNeeded {
+    param([switch]$Skip)
+
+    if ($Skip -or -not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) { return }
+    $active = Test-ManagerHasActiveTasks -ConfigPath $script:Config
+    $needsRecovery = $false
+    foreach ($t in @($active.Targets)) {
+        if ($t.Enabled -and $t.TaskState -in @('Ready', 'Disabled')) {
+            $needsRecovery = $true
+            break
+        }
+    }
+    if ($needsRecovery) {
+        $script:MutationQueue.Enqueue([pscustomobject]@{
+            Source = 'startup-reconcile'
+            Context = $null
+            Command = 'reconcile'
+            TargetName = ''
+            Parameters = @{}
+        })
+    }
+}
+
+function Test-BridgeMutationsInFlight {
+    return ($null -ne $script:ActiveMutationJob) -or ($script:MutationQueue.Count -gt 0)
+}
+
+function Read-CompletedWorkerOutput {
+    param($Worker)
+
+    $proc = $Worker.Process
+    [void]$Worker.StdoutTask.Wait(1000)
+    [void]$Worker.StderrTask.Wait(1000)
+    $stdout = if ($Worker.StdoutTask.IsCompleted) { $Worker.StdoutTask.Result.Trim() } else { '' }
+    $stderr = if ($Worker.StderrTask.IsCompleted) { $Worker.StderrTask.Result.Trim() } else { '' }
+    $exitCode = [int]$proc.ExitCode
+    $proc.Dispose()
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Stdout = $stdout
+        Stderr = $stderr
+    }
+}
+
+function Start-DeferredStateRefreshIfIdle {
+    if ($null -ne $script:ActiveStateJob -or $script:PendingStateContexts.Count -eq 0 -or (Test-BridgeMutationsInFlight)) {
+        return
+    }
+    $config = Read-WebConfig
+    $configError = Get-ManagerConfigValidationState -ConfigPath $script:Config -ManagerPath $script:ManagerPath
+    if ($null -ne $configError -or @($config.targets).Count -eq 0 -or -not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) {
+        $payload = Build-LiveStatePayload -Config $config -ConfigError $configError -StatusMap @{}
+        $waiting = $script:PendingStateContexts.ToArray()
+        $script:PendingStateContexts.Clear()
+        foreach ($ctx in $waiting) {
+            Write-JsonResponse $ctx 200 $payload
+        }
+        return
+    }
+    try {
+        $script:ActiveStateJob = Start-NewActiveStateJob
+    }
+    catch {
+        Add-WebLog "Deferred status refresh could not start: $($_.Exception.Message)" 'warning'
+        $payload = Build-LiveStatePayload -Config $config -ConfigError $null -StatusMap @{}
+        $waiting = $script:PendingStateContexts.ToArray()
+        $script:PendingStateContexts.Clear()
+        foreach ($ctx in $waiting) {
+            Write-JsonResponse $ctx 200 $payload
+        }
+    }
+}
+
+function Step-AsyncBridgeJobs {
+    Start-DeferredStateRefreshIfIdle
+    if ($null -ne $script:ActiveStateJob) {
+        $proc = $script:ActiveStateJob.Process
+        if ($proc.HasExited -or $script:ActiveStateJob.StartedAt.ElapsedMilliseconds -ge 55000) {
+            $statusMap = @{}
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch {}
+                [void]$proc.WaitForExit(1000)
+                $proc.Dispose()
+                Add-WebLog 'Status refresh timed out.' 'warning'
+            }
+            else {
+                $res = Read-CompletedWorkerOutput $script:ActiveStateJob
+                if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.Stdout)) {
+                    try { $statusMap = ConvertTo-StatusLookupMap ($res.Stdout | ConvertFrom-Json) }
+                    catch { Add-WebLog "Status refresh returned invalid JSON." 'warning' }
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($res.Stdout)) {
+                    try {
+                        $errObj = $res.Stdout | ConvertFrom-Json
+                        Add-WebLog "Status refresh could not complete: $(Get-PropertyValue $errObj 'error' 'Unknown error')" 'warning'
+                    }
+                    catch { Add-WebLog "Status refresh could not complete." 'warning' }
+                }
+            }
+            $completedJob = $script:ActiveStateJob
+            $script:ActiveStateJob = $null
+            if ($completedJob.StateEpoch -ne $script:StateEpoch) {
+                # Never publish status probed under a superseded mutation epoch.
+                # If mutations are still running, keep contexts queued until mutations drain.
+                if ($script:PendingStateContexts.Count -gt 0 -and -not (Test-BridgeMutationsInFlight)) {
+                    try {
+                        $script:ActiveStateJob = Start-NewActiveStateJob
+                        return
+                    }
+                    catch {
+                        Add-WebLog "Post-mutation status refresh could not restart: $($_.Exception.Message)" 'warning'
+                        $statusMap = @{}
+                    }
+                }
+                else {
+                    return
+                }
+            }
+            $config = Read-WebConfig
+            $configError = Get-ManagerConfigValidationState -ConfigPath $script:Config -ManagerPath $script:ManagerPath
+            $payload = Build-LiveStatePayload -Config $config -ConfigError $configError -StatusMap $statusMap
+            $waiting = $script:PendingStateContexts.ToArray()
+            $script:PendingStateContexts.Clear()
+            foreach ($ctx in $waiting) {
+                Write-JsonResponse $ctx 200 $payload
+            }
+        }
+    }
+
+    for ($idx = $script:ActiveUpdateJobs.Count - 1; $idx -ge 0; $idx--) {
+        $job = $script:ActiveUpdateJobs[$idx]
+        $proc = $job.Worker.Process
+        if ($proc.HasExited -or $job.Worker.StartedAt.ElapsedMilliseconds -ge 12000) {
+            $script:ActiveUpdateJobs.RemoveAt($idx)
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch {}
+                [void]$proc.WaitForExit(500)
+                $proc.Dispose()
+                $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+                $fallback.checkFailed = [bool]$job.Force
+                Write-JsonResponse $job.Context 200 $fallback
+            }
+            else {
+                $res = Read-CompletedWorkerOutput $job.Worker
+                try {
+                    $parsed = $res.Stdout | ConvertFrom-Json
+                    Write-JsonResponse $job.Context 200 $parsed
+                }
+                catch {
+                    $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+                    $fallback.checkFailed = [bool]$job.Force
+                    Write-JsonResponse $job.Context 200 $fallback
+                }
+            }
+        }
+    }
+
+    if ($null -eq $script:ActiveMutationJob -and $script:MutationQueue.Count -gt 0) {
+        $nextItem = $script:MutationQueue.Dequeue()
+        try {
+            $worker = Start-CliJsonSubprocess -Command $nextItem.Command -Parameters $nextItem.Parameters
+            $script:ActiveMutationJob = [pscustomobject]@{
+                Item = $nextItem
+                Worker = $worker
+            }
+        }
+        catch {
+            Add-WebLog $_.Exception.Message 'error'
+            if ($nextItem.Source -eq 'http' -and $null -ne $nextItem.Context) {
+                Write-JsonResponse $nextItem.Context 500 (ConvertTo-ManagerApiError $_.Exception)
+            }
+            elseif ($nextItem.Source -eq 'tray') {
+                Show-ManagerTrayNotification -Message $_.Exception.Message -IsError $true
+            }
+        }
+    }
+
+    if ($null -ne $script:ActiveMutationJob) {
+        $item = $script:ActiveMutationJob.Item
+        $worker = $script:ActiveMutationJob.Worker
+        $proc = $worker.Process
+        if ($proc.HasExited -or $worker.StartedAt.ElapsedMilliseconds -ge 290000) {
+            $script:ActiveMutationJob = $null
+            $script:StateEpoch++
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch {}
+                [void]$proc.WaitForExit(1000)
+                $proc.Dispose()
+                $timeoutMsg = "Operation '$($item.Command)' timed out."
+                Add-WebLog $timeoutMsg 'error'
+                if ($item.Source -eq 'http' -and $null -ne $item.Context) {
+                    Write-JsonResponse $item.Context 500 ([ordered]@{ code = 'MANAGER_TIMEOUT'; error = $timeoutMsg })
+                }
+                elseif ($item.Source -eq 'tray') {
+                    Show-ManagerTrayNotification -Message $timeoutMsg -IsError $true
+                }
+                return
+            }
+
+            $res = Read-CompletedWorkerOutput $worker
+            $parsed = $null
+            if (-not [string]::IsNullOrWhiteSpace($res.Stdout)) {
+                try { $parsed = $res.Stdout | ConvertFrom-Json } catch {}
+            }
+
+            if ($res.ExitCode -ne 0 -or ($null -ne $parsed -and (Get-PropertyValue $parsed 'ok' $true) -eq $false)) {
+                $errMsg = if ($null -ne $parsed) {
+                    [string](Get-PropertyValue $parsed 'error' (Get-PropertyValue $parsed 'message' $res.Stderr))
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($res.Stderr)) { $res.Stderr }
+                else { "Action '$($item.Command)' failed (exit code $($res.ExitCode))." }
+
+                Add-WebLog $errMsg 'error'
+                if ($item.Source -eq 'http' -and $null -ne $item.Context) {
+                    $errPayload = [ordered]@{ error = $errMsg }
+                    if ($null -ne $parsed) {
+                        $code = [string](Get-PropertyValue $parsed 'code' '')
+                        if (-not [string]::IsNullOrWhiteSpace($code) -and $code -ne 'COMMAND_FAILED') {
+                            $errPayload.code = $code
+                            $errPayload.details = Get-PropertyValue $parsed 'details' @{}
+                        }
+                    }
+                    Write-JsonResponse $item.Context 500 $errPayload
+                }
+                elseif ($item.Source -eq 'tray') {
+                    Show-ManagerTrayNotification -Message $errMsg -IsError $true
+                }
+                return
+            }
+
+            if ($item.Command -eq 'prepare-ssh') {
+                Add-WebLog "SSH readiness checked for $($item.TargetName)." 'success'
+                if ($null -ne $item.Context) {
+                    Write-JsonResponse $item.Context 200 ([ordered]@{
+                        ok = $true
+                        message = 'SSH readiness checked.'
+                        ready = [bool](Get-PropertyValue $parsed 'Ready' $false)
+                        interactionRequired = [bool](Get-PropertyValue $parsed 'InteractionRequired' $false)
+                        identityCreated = [bool](Get-PropertyValue $parsed 'IdentityCreated' $false)
+                        publicKeyUpdated = [bool](Get-PropertyValue $parsed 'PublicKeyUpdated' $false)
+                    })
+                }
+                return
+            }
+
+            if ($item.Command -eq 'bootstrap-key') {
+                $msg = [string](Get-PropertyValue $parsed 'message' "Dedicated SSH key deployed for $($item.TargetName).")
+                Add-WebLog $msg 'success'
+                if ($null -ne $item.Context) {
+                    Write-JsonResponse $item.Context 200 ([ordered]@{
+                        ok = $true
+                        message = $msg
+                        ready = $true
+                        alreadyRunning = $false
+                    })
+                }
+                return
+            }
+
+            $msgText = if ($null -ne $parsed) {
+                [string](Get-PropertyValue $parsed 'message' "$($item.Command) completed.")
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($res.Stdout)) { $res.Stdout }
+            else { "$($item.Command) completed." }
+
+            $tone = if ($item.Command -eq 'remove') { 'warning' } else { 'success' }
+            if ($item.Source -ne 'startup-reconcile' -or ($null -ne $parsed -and [int](Get-PropertyValue (Get-PropertyValue $parsed 'data' $null) 'count' 0) -gt 0)) {
+                Add-WebLog $msgText $tone
+            }
+            if ($item.Source -eq 'http' -and $null -ne $item.Context) {
+                Write-JsonResponse $item.Context 200 ([ordered]@{ ok = $true; message = $msgText })
+            }
+        }
+    }
+}
+
+function Stop-AllAsyncBridgeJobs {
+    if ($null -ne $script:ActiveStateJob) {
+        try { if (-not $script:ActiveStateJob.Process.HasExited) { $script:ActiveStateJob.Process.Kill() } } catch {}
+        try { $script:ActiveStateJob.Process.Dispose() } catch {}
+        $script:ActiveStateJob = $null
+    }
+    foreach ($ctx in $script:PendingStateContexts.ToArray()) {
+        try { $ctx.Response.Abort() } catch {}
+    }
+    $script:PendingStateContexts.Clear()
+
+    foreach ($job in $script:ActiveUpdateJobs.ToArray()) {
+        try { if (-not $job.Worker.Process.HasExited) { $job.Worker.Process.Kill() } } catch {}
+        try { $job.Worker.Process.Dispose() } catch {}
+        try { $job.Context.Response.Abort() } catch {}
+    }
+    $script:ActiveUpdateJobs.Clear()
+
+    if ($null -ne $script:ActiveMutationJob) {
+        try { if (-not $script:ActiveMutationJob.Worker.Process.HasExited) { $script:ActiveMutationJob.Worker.Process.Kill() } } catch {}
+        try { $script:ActiveMutationJob.Worker.Process.Dispose() } catch {}
+        if ($null -ne $script:ActiveMutationJob.Item.Context) {
+            try { $script:ActiveMutationJob.Item.Context.Response.Abort() } catch {}
+        }
+        $script:ActiveMutationJob = $null
+    }
+    while ($script:MutationQueue.Count -gt 0) {
+        $queued = $script:MutationQueue.Dequeue()
+        if ($null -ne $queued.Context) {
+            try { $queued.Context.Response.Abort() } catch {}
+        }
+    }
+}

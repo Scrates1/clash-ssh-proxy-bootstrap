@@ -1,6 +1,6 @@
 # Windows Manager UI Guide
 
-Current stable version: 1.2.0.
+Current stable version: 1.3.0.
 
 For the Chinese version, see [Windows 管理界面使用说明](WINDOWS-UI.zh-CN.md).
 
@@ -10,21 +10,16 @@ Double-click `Open-ProxyManager.vbs` in the repository root to open the manager
 without a black console window. Choose **Yes** when Windows shows the elevation
 prompt. Administrator permission is required to manage scheduled tasks.
 
-`Open-ProxyManager.cmd` remains available for compatibility. It immediately
-hands off to the VBS launcher and exits, although Windows may briefly flash a
-CMD window while starting a `.cmd` file. The UAC prompt is an expected security
-confirmation and cannot be hidden. Starting with 0.2.9, adding a target prepares
-its SSH key automatically and performs a silent preflight check. A separate
-PowerShell window appears only when Linux has not accepted the public key yet,
-so that the one-time Linux password can be entered. The password is never sent
-to the UI or stored.
+The UAC prompt is an expected security confirmation and cannot be hidden. Starting
+with 0.2.9, adding a target prepares its SSH key automatically and performs a
+silent preflight check. A separate PowerShell window appears only when Linux has
+not accepted the public key yet, so that the one-time Linux password can be
+entered. The password is never sent to the UI or stored.
 
-The default entry point uses the React/Vite dashboard. The page is displayed in
-a local Edge app window, and the PowerShell bridge listens only on `127.0.0.1`;
-the manager API is not exposed to the LAN. If the React bundle is missing, run
-`npm install` and `npm run build` in the repository's `web` directory. You can also use
-`Open-ProxyManager-React.vbs` or `Open-ProxyManager-React.cmd` to open the same interface.
-For everyday use, choose `Open-ProxyManager.vbs`.
+The manager uses a React/Vite dashboard displayed in a local browser window, and
+the PowerShell bridge listens only on `127.0.0.1`; the manager API is not exposed
+to the LAN. Prebuilt assets are included in `web/dist`; when developing from source
+with a missing bundle, run `npm install` and `npm run build` in the `web` directory.
 The React dashboard supports English and Chinese. Click `EN / 中` in the upper
 right corner to switch languages. The choice is saved in the local browser and
 is reused the next time the dashboard opens. Without a saved choice, the
@@ -186,11 +181,14 @@ Infrequent maintenance operations are grouped here:
 - **Refresh local status** reads only the Windows configuration, Clash port, and
   scheduled-task state. It does not connect to Linux and is fast.
 - **Remove target** first shows a confirmation dialog. After confirmation, the
-  Windows scheduled task, Linux proxy shell integration, and matching
+  Windows scheduled task, Linux proxy shell integration, and matching managed
   `authorized_keys` public key are removed. For a manager-generated dedicated
   key, the dialog is checked by default to remove the local private key and
-  `.pub` file as well. A manually specified external key is never removed
-  automatically. The Linux account itself is not deleted. If remote cleanup
+  `.pub` file as well (when **Skip remote Linux cleanup** is checked for an
+  offline or decommissioned server, key deletion unchecks itself by default so
+  keys are preserved unless you explicitly opt in to delete the local dedicated
+  key). A manually specified external key is never removed from disk or remote
+  `authorized_keys`. The Linux account itself is not deleted. If remote cleanup
   fails, the target configuration is retained so the operation can be retried.
 
 ### Health check
@@ -214,15 +212,6 @@ remaining active. The log records the duration of each target check.
 Those actions create confusing intermediate states such as “enabled but not
 running”. Since 0.2.3, the UI and public CLI expose only **Enable** and
 **Disable**; internal task start/stop routines remain implementation details.
-
-### Why does Open-ProxyManager.cmd show a window?
-
-A `.cmd` file must be run by the Windows CMD host, so an absolutely flash-free
-start cannot be guaranteed. Since 0.2.7 it only hands off quickly and does not
-keep a PowerShell window open. Double-click `Open-ProxyManager.vbs` when no
-black window is desired. The UAC prompt is expected. A separate interactive
-console appears only when the SSH preflight confirms that the Linux public key
-is not installed, or when **Configure SSH login** actually needs to install it.
 
 ### Why does SSH verification fail after entering the password?
 

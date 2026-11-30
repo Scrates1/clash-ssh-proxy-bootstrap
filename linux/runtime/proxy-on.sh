@@ -5,13 +5,18 @@ _clash_ssh_config="$HOME/.config/clash-ssh-proxy/config.sh"
 if [ ! -r "$_clash_ssh_config" ]; then
     echo "clash-ssh-proxy: missing $_clash_ssh_config" >&2
     unset _clash_ssh_config
+    # shellcheck disable=SC2317
     return 1 2>/dev/null || exit 1
 fi
 
+# shellcheck disable=SC1090
 . "$_clash_ssh_config"
 unset _clash_ssh_config
 
+: "${CLASH_SSH_NO_PROXY:=localhost,127.0.0.1,::1,[::1]}"
+
 export CLASH_SSH_PROXY
+export CLASH_SSH_NO_PROXY
 export http_proxy="$CLASH_SSH_PROXY"
 export https_proxy="$CLASH_SSH_PROXY"
 export HTTP_PROXY="$CLASH_SSH_PROXY"

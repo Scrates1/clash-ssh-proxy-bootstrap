@@ -2,25 +2,21 @@
 
 English version: [Windows Manager UI Guide](WINDOWS-UI.en-US.md)
 
-当前稳定版本：1.2.0。
+当前稳定版本：1.3.0。
 
 ## 打开方式
 
 双击仓库根目录的 `Open-ProxyManager.vbs`，可以在不出现黑色控制台窗口的情况下
 打开界面；Windows 权限提示出现时选择“是”。界面需要管理员权限来管理计划任务。
 
-`Open-ProxyManager.cmd` 仍可兼容使用，它会立即转交给 VBS 并退出，但 Windows 启动
-`.cmd` 时仍可能短暂闪一下 CMD 窗口。管理员权限提示（UAC）属于正常安全确认，不会
-被隐藏。0.2.9 起，新增目标默认自动准备 SSH 密钥并静默预检；只有 Linux 尚未接受
-该公钥时，程序才会打开单独的 PowerShell 控制台用于输入一次性 Linux 密码。输入或
-粘贴时不会显示任何字符，完成后直接按 Enter；若 Ctrl+V 无效，请用右键或 Shift+Insert
-粘贴。密码不会传给界面或保存。
+管理员权限提示（UAC）属于正常安全确认，不会被隐藏。0.2.9 起，新增目标默认自动准备
+SSH 密钥并静默预检；只有 Linux 尚未接受该公钥时，程序才会打开单独的 PowerShell 控制台
+用于输入一次性 Linux 密码。输入或粘贴时不会显示任何字符，完成后直接按 Enter；若 Ctrl+V
+无效，请用右键或 Shift+Insert 粘贴。密码不会传给界面或保存。
 
-当前默认入口使用 React/Vite 仪表盘：界面由本机 Edge 应用窗口显示，PowerShell
-桥接只监听 `127.0.0.1`，不会把管理 API 暴露到局域网。React 构建产物缺失时，在
-仓库的 `web` 目录执行 `npm install` 和 `npm run build`；也可以使用
-`Open-ProxyManager-React.vbs` 或 `Open-ProxyManager-React.cmd` 启动同一个界面；日常使用
-`Open-ProxyManager.vbs` 即可。
+管理界面使用 React/Vite 仪表盘，由本机浏览器窗口显示；PowerShell 桥接只监听
+`127.0.0.1`，不会把管理 API 暴露到局域网。预编译前端产物已内置在 `web/dist` 中；
+若在源码开发环境中缺失构建产物，可在仓库 `web` 目录执行 `npm install` 和 `npm run build`。
 React 仪表盘支持中英文切换。点击右上角的 `EN / 中` 即可切换，选择会保存在本机
 浏览器中，下次打开时继续使用上次的语言；如果还没有选择，会跟随浏览器的中文语言设置，
 否则默认使用英文。
@@ -143,8 +139,10 @@ SSH/代理状态时，仍可手动点击 Health check。
 - `Refresh local status`：只读取 Windows 本地配置、Clash 端口和计划任务状态，
   不连接 Linux，速度较快。
 - `Remove target`：先显示确认框。确认后删除 Windows 计划任务、Linux 代理 Shell
-  集成和该目标对应的 `authorized_keys` 公钥；对程序生成的专属私钥，确认框默认
-  勾选同时删除本机私钥和 `.pub` 文件。手工指定的外部私钥不会被自动删除。Linux
+  集成和该目标对应的受管 `authorized_keys` 公钥；对程序生成的专属私钥，确认框默认
+  勾选同时删除本机私钥和 `.pub` 文件（勾选“跳过远端 Linux 清理”处理离线或已退订服务器时，
+  删除私钥默认自动取消勾选以防误删，用户仍可按需手动勾选一并清理本机专属私钥）。
+  手工指定的外部私钥绝不会被删除本机文件或修改远端 `authorized_keys`。Linux
   账号本身不会删除；远端清理失败时会保留目标配置，方便重试。
 
 ### Health check
@@ -164,14 +162,6 @@ PowerShell/SSH 进程。
 
 它们会制造“允许但没有运行”等中间状态，容易与 Enable/Disable 混淆。0.2.3 起，
 界面和公开命令行只提供 `enable` 与 `disable`；内部启停计划任务仍由程序自动完成。
-
-### 为什么 Open-ProxyManager.cmd 会出现窗口
-
-`.cmd` 文件必须先由 Windows 的 CMD 主机执行，所以无法保证绝对零闪烁。0.2.7 起，
-它只做一次快速转交并立即退出，不会再保留 PowerShell 窗口。希望完全无黑框时，请
-直接双击 `Open-ProxyManager.vbs`。界面需要提权时仍会显示 UAC 权限提示，这是预期
-行为；只有自动预检确认 Linux 尚未接受 SSH 公钥，或主动执行 `Configure SSH login`
-且确实需要安装时，才会另外打开可交互控制台。
 
 ### 输入密码后提示公钥已复制，但 SSH 验证失败
 

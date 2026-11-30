@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 1.3.0 - 2026-11-30
+
+- Decouple the local HTTP bridge into `src/ui/Bridge.ps1` with non-blocking
+  asynchronous CLI subprocesses, coalesced state refreshes, serialized mutation
+  queues, `StateEpoch` stale-snapshot protection, and tray drain-on-exit.
+- Harden single-instance IPC (explicit Medium-integrity SDDL DACL/SACL for
+  pre-elevation wakeups) and launch browsers at Medium integrity via the
+  Explorer shell token instead of an elevated administrator context.
+- Enforce trusted Windows executable paths (`System32` / `Program Files` roots
+  plus SID-only NTFS DACL verification without domain-controller LSA lookups),
+  isolate cross-edition `PSModulePath` inheritance in PowerShell 5.1, and add
+  `-F none` SSH config isolation on managed tunnels and probes.
+- Run multi-target SSH and proxy probes concurrently in `Get-TargetStatus`,
+  guard configuration mutations with a global Named Mutex, preserve unmanaged
+  external SSH keys during target removal, and support IPv6 host:port formatting.
+- Consolidate the desktop launcher to a single official `Open-ProxyManager.vbs`
+  entry point and modularize the React UI into focused components with Escape
+  drawer dismissal, Ready-target toggle routing, an inline SVG favicon, and
+  RegExp `/v`-compatible HTML pattern validation.
+- Harden Linux runtime scripts (`proxy_status` disabled-shell hint, strict
+  `NO_PROXY` validation, POSIX `sh` compatibility) and exclude development/test
+  sources from packaged release archives via `.gitattributes` `export-ignore`.
+
 ## 1.2.0 - 2026-11-27
 
 - Add periodic GitHub Releases update detection (12-hour local cache with automatic

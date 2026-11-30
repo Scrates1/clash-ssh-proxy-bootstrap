@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -79,11 +83,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Check Bash syntax
+      - name: Check POSIX and Bash shell syntax
         run: |
+          for file in linux/runtime/*.sh; do
+            sh -n "$file"
+          done
           for file in linux/*.sh linux/runtime/*.sh tests/*.sh; do
             bash -n "$file"
           done
+          shellcheck linux/*.sh linux/runtime/*.sh
       - name: Run Linux integration tests
         run: bash tests/test-linux.sh
       - name: Check repository privacy

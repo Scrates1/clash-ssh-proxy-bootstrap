@@ -1,13 +1,14 @@
 import { expect, test } from '@playwright/test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const sessionStorageKey = 'clash-ssh-proxy-manager.session-token'
+let expectedVersion = ''
 let hostProcess
 let hostOutput = ''
 let managerUrl = ''
@@ -36,6 +37,7 @@ function waitForManagerUrl(process) {
 }
 
 test.beforeAll(async () => {
+  expectedVersion = (await readFile(join(repoRoot, 'VERSION'), 'utf8')).trim()
   temporaryDirectory = await mkdtemp(join(tmpdir(), 'clash-ssh-browser-test-'))
   const configPath = join(temporaryDirectory, 'config.json')
   testConfigPath = configPath
@@ -70,7 +72,7 @@ test('loads live state and preserves manager authorization across refresh', asyn
   await page.goto(managerUrl)
   expect((await initialState).status()).toBe(200)
   await expect(page.locator('.mode-pill.live.connected')).toBeVisible()
-  await expect(page.locator('.sidebar-footer .version')).toHaveText('v1.2.0')
+  await expect(page.locator('.sidebar-footer .version')).toHaveText(`v${expectedVersion}`)
   await expect.poll(() => page.url()).not.toContain('token=')
   expect(await page.evaluate((key) => sessionStorage.getItem(key), sessionStorageKey)).toBe(token)
 
@@ -257,7 +259,7 @@ test('shows a remote listener conflict in the wizard and lets the user edit with
   await expect(page.getByRole('button', { name: '继续检查 SSH', exact: true })).toBeEnabled()
 })
 
-test('allows editing the current port and shows update failures inside the modal', async ({ page }) => {
+test('allows editing the current port and preserves update failures inside the modal across focus refreshes', async ({ page }) => {
   await page.route('**/api/action', (route) => route.fulfill({ status: 500, json: {
     code: 'PROXY_VERIFICATION_FAILED', error: 'Raw verification error',
     details: { host: 'linux.example.com', port: 17897, localProxy: '127.0.0.1:7897' },
@@ -270,6 +272,47 @@ test('allows editing the current port and shows update failures inside the modal
   await page.getByRole('button', { name: 'Save changes', exact: true }).click()
   await expect(page.locator('.modal-card').getByRole('alert')).toContainText('SSH login succeeded')
   await expect(page.locator('.modal-card').getByRole('alert')).toContainText('127.0.0.1:7897')
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.locator('.modal-card').getByRole('alert')).toContainText('SSH login succeeded')
+})
+
+test('routes stopped Ready enabled targets to enable and switches languages without redundant state fetches', async ({ page }) => {
+  let stateRequests = 0
+  const actions = []
+  const stoppedEnabledTarget = {
+    ...primaryTarget,
+    enabled: true,
+    taskState: 'Ready',
+    ssh: 'OK',
+    proxy: 'FAIL',
+  }
+  await page.route('**/api/state', (route) => {
+    stateRequests++
+    return route.fulfill({ json: {
+      mode: 'live', configPath: 'isolated-test-config',
+      localProxy: { host: '127.0.0.1', port: 7897, up: true },
+      checkedAt: new Date().toISOString(), logs: [], targets: [stoppedEnabledTarget],
+    } })
+  })
+  await page.route('**/api/action', (route) => {
+    actions.push(route.request().postDataJSON())
+    return route.fulfill({ json: { ok: true } })
+  })
+  await page.goto(managerUrl)
+  await expect(page.locator('.mode-pill.live.connected')).toBeVisible()
+  const initialRequests = stateRequests
+
+  await page.locator('.locale-switch').getByRole('button', { name: 'Chinese', exact: true }).click()
+  expect(stateRequests).toBe(initialRequests)
+  await page.locator('.locale-switch').getByRole('button', { name: 'English', exact: true }).click()
+  expect(stateRequests).toBe(initialRequests)
+
+  await page.locator('.nav-item').filter({ hasText: 'Targets' }).click()
+  const enableBtn = page.locator('.target-row').getByRole('button', { name: 'Enable proxy', exact: true })
+  await expect(enableBtn).toBeVisible()
+  await enableBtn.click()
+  await expect.poll(() => actions.length).toBe(1)
+  expect(actions[0]).toMatchObject({ command: 'enable', target: { id: primaryTarget.id } })
 })
 
 test('preserves structured port errors through the real manager API before SSH setup', async ({ request }) => {
@@ -351,6 +394,29 @@ for (const language of ['en', 'zh-CN']) {
     await expect(page.locator('.target-row')).toContainText(chinese ? '已禁用' : 'Disabled')
   })
 }
+
+test('repairs SSH for an existing target using an existing local key without calling add', async ({ page }) => {
+  const actions = []
+  await page.route('**/api/action', (route) => {
+    const action = route.request().postDataJSON()
+    actions.push(action)
+    if (action.command === 'prepare-ssh') {
+      return route.fulfill({ json: { ok: true, ready: false, interactionRequired: true } })
+    }
+    return route.fulfill({ json: { ok: true, ready: Boolean(action.bootstrapIdentityFile), alreadyRunning: false } })
+  })
+  await showFixtureState(page, [{ ...primaryTarget, ssh: 'FAIL' }])
+  await page.locator('.nav-item').filter({ hasText: 'Targets' }).click()
+  await page.locator('.target-row').click()
+  await page.getByRole('button', { name: 'Configure SSH login', exact: true }).click()
+  const modal = page.locator('.modal-card')
+  await modal.getByRole('button', { name: /Use an existing SSH key instead/ }).click()
+  await modal.getByLabel('Existing SSH private key path', { exact: true }).fill('~/.ssh/id_ed25519')
+  await modal.getByRole('button', { name: 'Deploy with existing key', exact: true }).click()
+  await expect(modal).toContainText('SSH login is ready')
+  expect(actions.map((action) => action.command)).toEqual(['prepare-ssh', 'bootstrap-key', 'bootstrap-key'])
+  expect(actions[2]).toMatchObject({ command: 'bootstrap-key', bootstrapIdentityFile: '~/.ssh/id_ed25519' })
+})
 
 test('shows SSH readiness for an existing target without opening an unnecessary console', async ({ page }) => {
   const actions = []
@@ -444,13 +510,27 @@ for (const language of ['en', 'zh-CN']) {
     await expect(deleteKeyCheckbox).toBeChecked()
     await skipCheckbox.check()
     await expect(deleteKeyCheckbox).not.toBeChecked()
-    await expect(deleteKeyCheckbox).toBeDisabled()
+    await expect(deleteKeyCheckbox).toBeEnabled()
 
     await dialog.getByRole('button', { name: chinese ? '仅清理本机目标' : 'Remove local target only', exact: true }).click()
     await expect.poll(() => actions.length).toBe(1)
     expect(actions[0]).toMatchObject({
       command: 'remove',
       deleteIdentityFile: false,
+      skipRemoteUninstall: true,
+      target: { id: primaryTarget.id, name: primaryTarget.name },
+    })
+
+    // Re-open dialog and verify opting into private-key deletion while skipping remote cleanup
+    await page.locator('.target-row').click()
+    await page.getByRole('button', { name: chinese ? '移除目标' : 'Remove target', exact: true }).click()
+    await skipCheckbox.check()
+    await deleteKeyCheckbox.check()
+    await dialog.getByRole('button', { name: chinese ? '仅清理本机目标并删除私钥' : 'Remove local target and private key', exact: true }).click()
+    await expect.poll(() => actions.length).toBe(2)
+    expect(actions[1]).toMatchObject({
+      command: 'remove',
+      deleteIdentityFile: true,
       skipRemoteUninstall: true,
       target: { id: primaryTarget.id, name: primaryTarget.name },
     })
@@ -465,7 +545,7 @@ for (const language of ['en', 'zh-CN']) {
       if (route.request().method() === 'POST') manualChecks++
       return route.fulfill({
         json: {
-          currentVersion: '1.2.0',
+          currentVersion: expectedVersion,
           latestVersion: '1.3.0',
           updateAvailable: true,
           releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v1.3.0',

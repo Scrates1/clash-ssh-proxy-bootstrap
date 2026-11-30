@@ -1,9 +1,44 @@
 * text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.editorconfig text eol=lf
+VERSION text eol=lf
 *.ps1 text eol=crlf
 *.psm1 text eol=crlf
+*.vbs text eol=crlf
+*.cmd text eol=crlf
 *.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
 *.md text eol=lf
 *.json text eol=lf
 *.html text eol=lf
 *.svg text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
 web/dist/** text eol=lf
+
+# Exclude development, test, and CI sources from git archive release zips
+/.editorconfig export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.github export-ignore
+/CONTRIBUTING.md export-ignore
+/TODO.md export-ignore
+/tests export-ignore
+/web/.gitignore export-ignore
+/web/e2e export-ignore
+/web/src export-ignore
+/web/eslint.config.js export-ignore
+/web/index.html export-ignore
+/web/package-lock.json export-ignore
+/web/package.json export-ignore
+/web/playwright.config.mjs export-ignore
+/web/tsconfig.app.json export-ignore
+/web/tsconfig.json export-ignore
+/web/tsconfig.node.json export-ignore
+/web/vite.config.ts export-ignore

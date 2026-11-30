@@ -12,6 +12,9 @@ function Write-Step {
 if ([string]::IsNullOrWhiteSpace($Config)) {
     $Config = Get-DefaultConfigPath
 }
+else {
+    $Config = Resolve-ManagerPath -Path $Config
+}
 
 function New-DefaultConfig {
     [pscustomobject]@{
@@ -34,21 +37,6 @@ function New-TargetId {
     return "tgt-$([guid]::NewGuid().ToString('N'))"
 }
 
-function Get-LegacyTargetId {
-    param([string]$TargetName)
-
-    $bytes = [Text.Encoding]::UTF8.GetBytes([string]$TargetName)
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $hashBytes = $sha256.ComputeHash($bytes)
-    }
-    finally {
-        $sha256.Dispose()
-    }
-    $hash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
-    return "tgt-legacy-$hash"
-}
-
 function Assert-TargetId {
     param([string]$TargetId)
 
@@ -58,12 +46,38 @@ function Assert-TargetId {
     }
 }
 
+function Get-ManagedKeyDirectories {
+    param([string]$ConfigPath = '')
+
+    $directories = New-Object 'System.Collections.Generic.List[string]'
+    $effectiveConfig = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
+        Resolve-ManagerPath -Path $ConfigPath
+    }
+    elseif ($null -ne (Get-Variable -Name Config -Scope Script -ErrorAction SilentlyContinue) -and
+        -not [string]::IsNullOrWhiteSpace([string]$script:Config)) {
+        Resolve-ManagerPath -Path ([string]$script:Config)
+    }
+    else {
+        Get-DefaultConfigPath
+    }
+    $primaryDir = Join-Path (Split-Path -Parent $effectiveConfig) 'keys'
+    [void]$directories.Add($primaryDir)
+
+    $defaultDir = Join-Path (Split-Path -Parent (Get-DefaultConfigPath)) 'keys'
+    if (-not [string]::Equals($primaryDir, $defaultDir, [StringComparison]::OrdinalIgnoreCase)) {
+        [void]$directories.Add($defaultDir)
+    }
+    return $directories.ToArray()
+}
+
 function Get-ManagedIdentityPath {
-    param([string]$TargetId)
+    param(
+        [string]$TargetId,
+        [string]$ConfigPath = ''
+    )
 
     Assert-TargetId $TargetId
-    $configDirectory = Split-Path -Parent (Get-DefaultConfigPath)
-    $keyDirectory = Join-Path $configDirectory 'keys'
+    $keyDirectory = @(Get-ManagedKeyDirectories -ConfigPath $ConfigPath)[0]
     return Join-Path $keyDirectory "$TargetId.ed25519"
 }
 
@@ -73,14 +87,7 @@ function Get-CanonicalIdentityPath {
     if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
         return ''
     }
-    $expanded = [Environment]::ExpandEnvironmentVariables($IdentityFile)
-    if ($expanded -eq '~') {
-        $expanded = [Environment]::GetFolderPath('UserProfile')
-    }
-    elseif ($expanded.StartsWith('~/') -or $expanded.StartsWith('~\')) {
-        $expanded = Join-Path ([Environment]::GetFolderPath('UserProfile')) $expanded.Substring(2)
-    }
-    return [IO.Path]::GetFullPath($expanded).ToUpperInvariant()
+    return (Resolve-ManagerPath -Path $IdentityFile).ToUpperInvariant()
 }
 
 function Get-TargetConnectionKey {
@@ -93,7 +100,10 @@ function Get-TargetConnectionKey {
 }
 
 function Test-TargetUsesManagedIdentity {
-    param($Target)
+    param(
+        $Target,
+        [string]$ConfigPath = ''
+    )
 
     $targetId = [string](Get-ObjectProperty $Target 'id' '')
     $identityFile = [string](Get-ObjectProperty $Target 'identityFile' '')
@@ -102,11 +112,14 @@ function Test-TargetUsesManagedIdentity {
         return $false
     }
     try {
-        return [string]::Equals(
-            (Get-CanonicalIdentityPath $identityFile),
-            (Get-CanonicalIdentityPath (Get-ManagedIdentityPath $targetId)),
-            [StringComparison]::OrdinalIgnoreCase
-        )
+        $actual = Get-CanonicalIdentityPath $identityFile
+        foreach ($keyDir in @(Get-ManagedKeyDirectories -ConfigPath $ConfigPath)) {
+            $expected = Get-CanonicalIdentityPath (Join-Path $keyDir "$targetId.ed25519")
+            if ([string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+        return $false
     }
     catch {
         return $false
@@ -142,18 +155,23 @@ function Read-ManagerConfig {
         [switch]$AllowMissing
     )
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+    $resolvedPath = Resolve-ManagerPath -Path $Path
+    if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
         if ($AllowMissing) {
             return New-DefaultConfig
         }
-        throw "Configuration file not found: $Path"
+        throw "Configuration file not found: $resolvedPath"
     }
 
     try {
-        $parsed = Read-Utf8TextFile $Path | ConvertFrom-Json
+        $rawText = Read-Utf8TextFile $resolvedPath
+        if (-not $rawText.TrimStart().StartsWith('{')) {
+            throw 'Root JSON value must be an object.'
+        }
+        $parsed = $rawText | ConvertFrom-Json
     }
     catch {
-        throw "Invalid JSON configuration '$Path': $($_.Exception.Message)"
+        throw "Invalid JSON configuration '$resolvedPath': $($_.Exception.Message)"
     }
 
     Test-ManagerConfig -ManagerConfig $parsed
@@ -317,12 +335,14 @@ function Test-ManagerConfig {
     Test-Port (Get-ObjectProperty $ManagerConfig.defaults 'sshPort' $null) 'defaults.sshPort'
     Test-Port (Get-ObjectProperty $ManagerConfig.defaults 'remoteProxyPort' $null) 'defaults.remoteProxyPort'
     Assert-PlainConfigString $ManagerConfig.defaults.identityFile 'defaults.identityFile'
+    [void](Assert-SafeLocalFilePath -Path $ManagerConfig.defaults.identityFile -Label 'defaults.identityFile')
     Assert-ConfigStringArray $ManagerConfig.defaults.noProxyExtra 'defaults.noProxyExtra'
 
     $names = @{}
     $taskNames = @{}
     $targetIds = @{}
     $connections = @{}
+    $hostPorts = @{}
     $identityPaths = @{}
     foreach ($rawTarget in @($ManagerConfig.targets)) {
         Assert-ConfigObjectShape $rawTarget 'target' `
@@ -361,6 +381,7 @@ function Test-ManagerConfig {
         }
         if (Test-ObjectProperty $rawTarget 'identityFile') {
             Assert-PlainConfigString $rawTarget.identityFile "identityFile for target $($rawTarget.name)"
+            [void](Assert-SafeLocalFilePath -Path $rawTarget.identityFile -Label "identityFile for target $($rawTarget.name)")
         }
         if (Test-ObjectProperty $rawTarget 'noProxyExtra') {
             Assert-ConfigStringArray `
@@ -381,6 +402,13 @@ function Test-ManagerConfig {
         if ($connections.ContainsKey($connectionKey)) {
             throw "Duplicate target SSH account: $($target.user)@$($target.host). Use update instead of creating another target."
         }
+        $hostPortKey = "$($target.host.Trim().ToLowerInvariant())|$($target.remoteProxyPort)"
+        if ($hostPorts.ContainsKey($hostPortKey)) {
+            $ownerTarget = $hostPorts[$hostPortKey]
+            throw (New-ManagerActionException 'REMOTE_PROXY_PORT_ASSIGNED' `
+                "Remote proxy port $($target.remoteProxyPort) on $($target.host) is already assigned to target '$($ownerTarget.name)' ($($ownerTarget.user))." `
+                @{ host = $target.host; port = $target.remoteProxyPort; owner = $ownerTarget.name; user = $ownerTarget.user })
+        }
         $identityKey = Get-CanonicalIdentityPath $target.identityFile
         if ($identityPaths.ContainsKey($identityKey)) {
             throw (New-ManagerActionException 'DUPLICATE_IDENTITY' `
@@ -391,6 +419,7 @@ function Test-ManagerConfig {
         $taskNames[$target.taskName] = $true
         $targetIds[$target.id] = $true
         $connections[$connectionKey] = $true
+        $hostPorts[$hostPortKey] = $target
         $identityPaths[$identityKey] = $true
     }
 }
@@ -408,39 +437,63 @@ function Save-ManagerConfig {
     )
 
     Test-ManagerConfig -ManagerConfig $ManagerConfig
-    $parent = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    }
-    $temporaryPath = "$Path.tmp.$PID"
     $json = $ManagerConfig | ConvertTo-Json -Depth 8
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    try {
-        [System.IO.File]::WriteAllText($temporaryPath, "$json`r`n", $encoding)
-        Move-Item -LiteralPath $temporaryPath -Destination $Path -Force
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
-            Remove-Item -LiteralPath $temporaryPath -Force
-        }
-    }
+    Write-AtomicUtf8File -Path $Path -Content $json -LineEnding "`r`n"
 }
 
-function Get-ConfigMutationLockName {
-    param([string]$Path)
+function New-HashedLockName {
+    param(
+        [string]$Prefix,
+        [string]$CanonicalKey
+    )
 
-    $expandedPath = [Environment]::ExpandEnvironmentVariables($Path)
-    $fullPath = [IO.Path]::GetFullPath($expandedPath).ToUpperInvariant()
-    $pathBytes = [Text.Encoding]::UTF8.GetBytes($fullPath)
+    $keyBytes = [Text.Encoding]::UTF8.GetBytes($CanonicalKey)
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
-        $hashBytes = $sha256.ComputeHash($pathBytes)
+        $hashBytes = $sha256.ComputeHash($keyBytes)
     }
     finally {
         $sha256.Dispose()
     }
     $hash = ([BitConverter]::ToString($hashBytes)).Replace('-', '')
-    return "Local\ClashSshProxy.Config.$hash"
+    return "$Prefix.$hash"
+}
+
+function Get-ConfigMutationLockName {
+    param([string]$Path)
+
+    $fullPath = (Resolve-ManagerPath -Path $Path).ToUpperInvariant()
+    return New-HashedLockName -Prefix 'Local\ClashSshProxy.Config' -CanonicalKey $fullPath
+}
+
+function Enter-NamedMutationMutex {
+    param(
+        [string]$LockName,
+        [string]$BusyMessage,
+        [int]$TimeoutMilliseconds = 30000
+    )
+
+    $mutex = $null
+    $acquired = $false
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, $LockName)
+        try {
+            $acquired = $mutex.WaitOne($TimeoutMilliseconds, $false)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+        if (-not $acquired) {
+            throw $BusyMessage
+        }
+        return $mutex
+    }
+    catch {
+        if ($null -ne $mutex -and -not $acquired) {
+            $mutex.Dispose()
+        }
+        throw
+    }
 }
 
 function Enter-ConfigMutationLock {
@@ -450,26 +503,10 @@ function Enter-ConfigMutationLock {
     )
 
     $lockName = Get-ConfigMutationLockName $Path
-    $mutex = New-Object System.Threading.Mutex($false, $lockName)
-    $acquired = $false
-    try {
-        try {
-            $acquired = $mutex.WaitOne($TimeoutMilliseconds, $false)
-        }
-        catch [System.Threading.AbandonedMutexException] {
-            $acquired = $true
-        }
-        if (-not $acquired) {
-            throw "Another proxy-manager process is modifying '$Path'. Try again after it finishes."
-        }
-        return $mutex
-    }
-    catch {
-        if (-not $acquired) {
-            $mutex.Dispose()
-        }
-        throw
-    }
+    return Enter-NamedMutationMutex `
+        -LockName $lockName `
+        -BusyMessage "Another proxy-manager process is modifying '$Path'. Try again after it finishes." `
+        -TimeoutMilliseconds $TimeoutMilliseconds
 }
 
 function Exit-ConfigMutationLock {
@@ -484,6 +521,25 @@ function Exit-ConfigMutationLock {
     finally {
         $Mutex.Dispose()
     }
+}
+
+function Enter-KeyMutationLock {
+    param(
+        [string]$IdentityPath,
+        [int]$TimeoutMilliseconds = 30000
+    )
+
+    $canonicalKey = Get-CanonicalIdentityPath $IdentityPath
+    $lockName = New-HashedLockName -Prefix 'Local\ClashSshProxy.Key' -CanonicalKey $canonicalKey
+    return Enter-NamedMutationMutex `
+        -LockName $lockName `
+        -BusyMessage "Another proxy-manager process is accessing SSH identity '$IdentityPath'. Try again shortly." `
+        -TimeoutMilliseconds $TimeoutMilliseconds
+}
+
+function Exit-KeyMutationLock {
+    param([AllowNull()]$Mutex)
+    Exit-ConfigMutationLock $Mutex
 }
 
 function Get-ConfigTarget {
@@ -527,9 +583,9 @@ function New-TargetFromCli {
         $existingResolved = Resolve-ConfiguredTarget $ManagerConfig $ExistingTarget
     }
 
-   $hostValue = if ($script:CliParameters.ContainsKey('RemoteHost')) { $RemoteHost } elseif ($null -ne $existingResolved) { $existingResolved.host } else { '' }
-   $userValue = if ($script:CliParameters.ContainsKey('RemoteUser')) { $RemoteUser } elseif ($null -ne $existingResolved) { $existingResolved.user } else { '' }
-   $sshPortValue = if ($script:CliParameters.ContainsKey('SshPort')) { $SshPort } elseif ($null -ne $existingResolved) { $existingResolved.sshPort } else { [int]$ManagerConfig.defaults.sshPort }
+    $hostValue = if ($script:CliParameters.ContainsKey('RemoteHost')) { $RemoteHost } elseif ($null -ne $existingResolved) { $existingResolved.host } else { '' }
+    $userValue = if ($script:CliParameters.ContainsKey('RemoteUser')) { $RemoteUser } elseif ($null -ne $existingResolved) { $existingResolved.user } else { '' }
+    $sshPortValue = if ($script:CliParameters.ContainsKey('SshPort')) { $SshPort } elseif ($null -ne $existingResolved) { $existingResolved.sshPort } else { [int]$ManagerConfig.defaults.sshPort }
     $identityProvided = $script:CliParameters.ContainsKey('IdentityFile')
     if ($identityProvided -and [string]::IsNullOrWhiteSpace($IdentityFile)) {
         throw '-IdentityFile cannot be empty'
@@ -546,10 +602,10 @@ function New-TargetFromCli {
     else {
         ''
     }
-   $remotePortValue = if ($script:CliParameters.ContainsKey('RemoteProxyPort')) { $RemoteProxyPort } elseif ($null -ne $existingResolved) { $existingResolved.remoteProxyPort } else { [int]$ManagerConfig.defaults.remoteProxyPort }
-   $taskValue = if ($script:CliParameters.ContainsKey('TaskName')) { $TaskName } elseif ($null -ne $existingResolved) { $existingResolved.taskName } else { Get-SafeTaskName $Name }
-   $noProxyValue = if ($script:CliParameters.ContainsKey('NoProxyExtra')) { @($NoProxyExtra) } elseif ($null -ne $existingResolved) { @($existingResolved.noProxyExtra) } else { @($ManagerConfig.defaults.noProxyExtra) }
-   $enabledValue = if ($null -ne $existingResolved) { [bool]$existingResolved.enabled } else { $true }
+    $remotePortValue = if ($script:CliParameters.ContainsKey('RemoteProxyPort')) { $RemoteProxyPort } elseif ($null -ne $existingResolved) { $existingResolved.remoteProxyPort } else { [int]$ManagerConfig.defaults.remoteProxyPort }
+    $taskValue = if ($script:CliParameters.ContainsKey('TaskName')) { $TaskName } elseif ($null -ne $existingResolved) { $existingResolved.taskName } else { Get-SafeTaskName $Name }
+    $noProxyValue = if ($script:CliParameters.ContainsKey('NoProxyExtra')) { @($NoProxyExtra) } elseif ($null -ne $existingResolved) { @($existingResolved.noProxyExtra) } else { @($ManagerConfig.defaults.noProxyExtra) }
+    $enabledValue = if ($null -ne $existingResolved) { [bool]$existingResolved.enabled } else { $true }
     $targetIdValue = if ($null -ne $existingResolved -and (Test-ObjectProperty $ExistingTarget 'id') -and -not [string]::IsNullOrWhiteSpace([string]$ExistingTarget.id)) {
         [string]$ExistingTarget.id
     }
@@ -573,30 +629,30 @@ function New-TargetFromCli {
         $identityManaged = $sameIdentity -and [bool]$existingResolved.identityManaged
     }
 
-   $target = [pscustomobject]@{
+    $target = [pscustomobject]@{
         id = $targetIdValue
-       name = $Name
-       host = $hostValue
-       user = $userValue
-       taskName = $taskValue
-       enabled = $enabledValue
-       sshPort = [int]$sshPortValue
-       identityFile = $identityValue
+        name = $Name
+        host = $hostValue
+        user = $userValue
+        taskName = $taskValue
+        enabled = $enabledValue
+        sshPort = [int]$sshPortValue
+        identityFile = $identityValue
         identityManaged = $identityManaged
-       remoteProxyPort = [int]$remotePortValue
-       noProxyExtra = @($noProxyValue)
-   }
+        remoteProxyPort = [int]$remotePortValue
+        noProxyExtra = @($noProxyValue)
+    }
 
     Assert-TargetConnectionUnchanged $target $existingResolved
     Assert-TargetConnectionAvailable $ManagerConfig $target $ExistingTarget
     Assert-TargetIdentityAvailable $ManagerConfig $target $ExistingTarget
 
-   $testConfig = New-DefaultConfig
-   $testConfig.proxy = $ManagerConfig.proxy
-   $testConfig.defaults = $ManagerConfig.defaults
-   $testConfig.targets = @($target)
-   Test-ManagerConfig $testConfig
-   return $target
+    $testConfig = New-DefaultConfig
+    $testConfig.proxy = $ManagerConfig.proxy
+    $testConfig.defaults = $ManagerConfig.defaults
+    $testConfig.targets = @($target)
+    Test-ManagerConfig $testConfig
+    return $target
 }
 
 function Assert-TargetConnectionUnchanged {

@@ -10,7 +10,6 @@ $englishHelpDocument = Join-Path $repoRoot 'docs\WINDOWS-UI.en-US.md'
 $architectureDocument = Join-Path $repoRoot 'docs\ARCHITECTURE.zh-CN.md'
 $englishArchitectureDocument = Join-Path $repoRoot 'docs\ARCHITECTURE.en-US.md'
 $versionFile = Join-Path $repoRoot 'VERSION'
-$launcherCmd = Join-Path $repoRoot 'Open-ProxyManager.cmd'
 $launcherVbs = Join-Path $repoRoot 'Open-ProxyManager.vbs'
 
 function Assert-PowerShellParses {
@@ -31,6 +30,7 @@ $sourceRoot = Join-Path $repoRoot 'src'
 $commonModule = Join-Path $sourceRoot 'Common.ps1'
 $managerModuleRoot = Join-Path $sourceRoot 'manager'
 $sharedUiModule = Join-Path $sourceRoot 'ui\Bootstrap.ps1'
+$bridgeUiModule = Join-Path $sourceRoot 'ui\Bridge.ps1'
 $httpUiModule = Join-Path $sourceRoot 'ui\Http.ps1'
 $updateCheckUiModule = Join-Path $sourceRoot 'ui\UpdateCheck.ps1'
 $hardeningTest = Join-Path $PSScriptRoot 'Test-Hardening.ps1'
@@ -45,7 +45,7 @@ $managerModulePaths = @(
     (Join-Path $managerModuleRoot 'Remote.ps1'),
     (Join-Path $managerModuleRoot 'Operations.ps1')
 )
-$reactModulePaths = @($commonModule, $sharedUiModule, $httpUiModule, $updateCheckUiModule)
+$reactModulePaths = @($commonModule, $sharedUiModule, $bridgeUiModule, $httpUiModule, $updateCheckUiModule)
 foreach ($sourcePath in @($manager, $reactHost) + $managerModulePaths + $reactModulePaths) {
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
         throw "Expected PowerShell source file is missing: $sourcePath"
@@ -113,8 +113,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Windowless launcher smoke test failed with exit code $LASTEXITCODE"
 }
 
-if ((Get-Content -Raw -LiteralPath $versionFile).Trim() -ne '1.2.0') {
-    throw 'Unexpected repository version'
+$expectedVersion = (Get-Content -Raw -LiteralPath $versionFile).Trim()
+if ($expectedVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Unexpected repository version format: $expectedVersion"
 }
 $readmePath = Join-Path $repoRoot 'README.md'
 $chineseReadmePath = Join-Path $repoRoot 'README.zh-CN.md'
@@ -127,10 +128,10 @@ if (-not (Test-Path -LiteralPath $readmePath -PathType Leaf) -or
 $readmeSource = Get-Content -Raw -Encoding UTF8 -LiteralPath $readmePath
 $chineseReadmeSource = Get-Content -Raw -Encoding UTF8 -LiteralPath $chineseReadmePath
 if (-not $readmeSource.Contains('README.zh-CN.md') -or
-    -not $readmeSource.Contains('clash-ssh-proxy-bootstrap-1.2.0.zip') -or
+    -not $readmeSource.Contains("clash-ssh-proxy-bootstrap-$expectedVersion.zip") -or
     -not $chineseReadmeSource.Contains('README.md') -or
-    -not $chineseReadmeSource.Contains('clash-ssh-proxy-bootstrap-1.2.0.zip')) {
-    throw 'README language switcher or v1.2.0 release download link is missing'
+    -not $chineseReadmeSource.Contains("clash-ssh-proxy-bootstrap-$expectedVersion.zip")) {
+    throw "README language switcher or v$expectedVersion release download link is missing"
 }
 if (-not (Test-Path -LiteralPath $helpDocument -PathType Leaf)) {
     throw 'Chinese Windows UI help document is missing'
@@ -178,10 +179,10 @@ foreach ($diagramName in @(
 }
 $helpSource = Get-Content -Raw -Encoding UTF8 -LiteralPath $helpDocument
 $englishHelpSource = Get-Content -Raw -Encoding UTF8 -LiteralPath $englishHelpDocument
-foreach ($term in @('Add target', 'Advanced SSH settings', 'Configure SSH login', 'BLOCKED', 'CHECKING', 'RECOVERING', '1.2.0', 'Open-ProxyManager.vbs')) {
+foreach ($term in @('Add target', 'Advanced SSH settings', 'Configure SSH login', 'BLOCKED', 'CHECKING', 'RECOVERING', $expectedVersion, 'Open-ProxyManager.vbs')) {
     if (-not $helpSource.Contains($term)) { throw "UI help is missing: $term" }
 }
-foreach ($term in @('Add target', 'Advanced SSH settings', 'Configure SSH login', 'BLOCKED', 'CHECKING', 'RECOVERING', '1.2.0', 'Open-ProxyManager.vbs')) {
+foreach ($term in @('Add target', 'Advanced SSH settings', 'Configure SSH login', 'BLOCKED', 'CHECKING', 'RECOVERING', $expectedVersion, 'Open-ProxyManager.vbs')) {
     if (-not $englishHelpSource.Contains($term)) { throw "English UI help is missing: $term" }
 }
 
@@ -802,7 +803,8 @@ foreach ($requiredSource in @(
     'RedirectStandardInput',
     'WaitForExit(15000)',
     '[IO.File]::Move($temporaryIdentityPath, $identityPath)',
-    'Move-Item -LiteralPath $temporaryPath -Destination $Path -Force',
+    'function Write-AtomicUtf8File',
+    '[System.IO.File]::Replace($temporaryPath, $resolvedPath, [NullString]::Value, $false)',
     'awk -v key_type=',
     '[ ! -s `"`$HOME/.ssh/authorized_keys`" ]',
     "'ConnectTimeout=8'",
@@ -859,7 +861,7 @@ $mutationWrapperMatch = [regex]::Match(
     '(?s)\$configMutationLock = \$null.*?Enter-ConfigMutationLock.*?switch \(\$Command\).*?finally.*?Exit-ConfigMutationLock'
 )
 $requiredMutationCommands = @(
-    'add', 'adopt', 'prepare-ssh', 'bootstrap-key', 'enable', 'disable',
+    'add', 'adopt', 'enable', 'disable',
     'update', 'update-all', 'install-all', 'remove'
 )
 $mutationCommandMatch = [regex]::Match(
@@ -872,7 +874,7 @@ $missingMutationCommands = @($requiredMutationCommands | Where-Object {
 if (-not $mutationWrapperMatch.Success -or
     -not $mutationCommandMatch.Success -or
     $missingMutationCommands.Count -gt 0 -or
-    -not $managerConfigSource.Contains('Remove-Item -LiteralPath $temporaryPath -Force')) {
+    -not $managerSource.Contains('Remove-Item -LiteralPath $temporaryPath -Force')) {
     throw 'Configuration mutations are not serialized across the complete transaction'
 }
 if ($managerTunnelSource.Contains('Get-TunnelLauncherStatusPath') -or
@@ -910,13 +912,12 @@ foreach ($interactiveConsoleMarker in @(
     }
 }
 
-$launcherCmdSource = Get-Content -Raw -LiteralPath $launcherCmd
-$launcherVbsSource = Get-Content -Raw -LiteralPath $launcherVbs
-if (-not $launcherCmdSource.Contains('wscript.exe') -or
-    -not $launcherCmdSource.Contains('Open-ProxyManager.vbs') -or
-    $launcherCmdSource.Contains('powershell.exe')) {
-    throw 'CMD compatibility launcher does not immediately hand off to WScript'
+foreach ($legacyLauncher in @('Open-ProxyManager.cmd', 'Open-ProxyManager-React.vbs', 'Open-ProxyManager-React.cmd')) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot $legacyLauncher)) {
+        throw "Redundant root launcher should not exist: $legacyLauncher"
+    }
 }
+$launcherVbsSource = Get-Content -Raw -LiteralPath $launcherVbs
 foreach ($launcherMarker in @(
     'shell.Run(commandLine, 0, waitForExit)',
     '-WindowStyle Hidden',

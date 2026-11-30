@@ -31,9 +31,13 @@ it('explains how to recover from a local bridge connection or session failure', 
   expect(formatManagerError(timeout, 'fallback', translate)).toContain('An operation may still be running')
 })
 
-it('formats config, elevation, and bootstrap identity errors clearly', () => {
+it('formats config, elevation, proxy, and bootstrap identity errors clearly', () => {
   expect(formatManagerError(new ManagerActionError('raw', 'DUPLICATE_IDENTITY'), 'fallback', translate)).toContain('share the same SSH private key')
   expect(formatManagerError(new ManagerActionError('raw', 'ELEVATION_REQUIRED'), 'fallback', translate)).toContain('Administrator privileges')
   expect(formatManagerError(new ManagerActionError('raw', 'HOST_KEY_NOT_TRUSTED', { destination: 'ubuntu@203.0.113.10' }), 'fallback', translate)).toContain('ubuntu@203.0.113.10')
   expect(formatManagerError(new ManagerActionError('raw', 'BOOTSTRAP_AUTH_FAILED', { destination: 'ubuntu@203.0.113.10' }), 'fallback', translate)).toContain('ssh-agent')
+  expect(formatManagerError(new ManagerActionError('raw', 'LOCAL_PROXY_OFFLINE', { localProxy: '127.0.0.1:7897' }), 'fallback', translate)).toContain('127.0.0.1:7897')
+  expect(formatManagerError(new ManagerActionError('raw', 'TARGET_ALREADY_EXISTS', { name: 'edge' }), 'fallback', translate)).toContain('edge already exists')
+  expect(formatManagerError(new ManagerActionError('raw', 'SSH_AUTH_REQUIRED'), 'fallback', translate)).toContain('SSH key authentication')
+  expect(formatManagerError(new ManagerActionError('Command does not support -WhatIf', 'WHATIF_NOT_SUPPORTED'), 'fallback', translate)).toContain('-WhatIf')
 })

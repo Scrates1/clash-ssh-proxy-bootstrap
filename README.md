@@ -5,7 +5,7 @@
   <h1>Clash SSH Proxy Manager</h1>
   <p><strong>A clean local UI for managing SSH proxy tunnels from Windows to remote Linux hosts through Clash.</strong></p>
   <p>
-    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.2.0/clash-ssh-proxy-bootstrap-1.2.0.zip"><strong>Download v1.2.0 ZIP</strong></a>
+    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip"><strong>Download v1.3.0 ZIP</strong></a>
     ·
     <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest">Releases</a>
     ·
@@ -49,17 +49,16 @@ one target does not affect the others.
 
 ### 1. Download and launch
 
-1. Download [clash-ssh-proxy-bootstrap-1.2.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.2.0/clash-ssh-proxy-bootstrap-1.2.0.zip) (or browse [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)) and extract it.
+1. Download [clash-ssh-proxy-bootstrap-1.3.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip) (or browse [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)) and extract it.
 2. Keep `Open-ProxyManager.vbs`, `web/dist`, and the other files in their original directory layout.
 3. Double-click `Open-ProxyManager.vbs`.
 4. Approve the Windows UAC prompt; the local React UI opens automatically.
 
-Normal use does not require npm, Node.js, Docker, a database, or a separate web server. `Open-ProxyManager.cmd`
-is available as a fallback launcher, though VBS is preferred to avoid a brief console flash.
+Normal use does not require npm, Node.js, Docker, a database, or a separate web server.
 
-When you close the window (`X`), if background proxy tunnels are active, the manager minimizes to the Windows
-system tray (click the tray icon to reopen; right-click to **Exit (Keep Tunnels Running)** or
-**Stop All Tunnels & Exit**). If no tunnels are active, the tray host exits automatically.
+When you close the window (`X`), the manager stays resident in the Windows system tray without stopping
+active tunnels (click the tray icon to reopen; right-click for **Disable All Tunnels**,
+**Disable All & Exit**, or **Exit Tray (Keep Tunnels)**).
 
 ### 2. Check the prerequisites
 
@@ -160,9 +159,9 @@ Every operation is also available through `proxy-manager.ps1` as the single sour
 
 ## FAQ
 
-### Which launcher should I use, and how do I reopen the window?
+### How do I launch or reopen the window?
 
-Use `Open-ProxyManager.vbs` (`Open-ProxyManager-React.vbs` opens the same interface). Closing the window (`X`)
+Double-click `Open-ProxyManager.vbs`. Closing the window (`X`)
 minimizes to the Windows system tray when background tunnels are active, and never stops enabled tunnels.
 Click the tray icon or double-click `Open-ProxyManager.vbs` again at any time to reopen the UI.
 

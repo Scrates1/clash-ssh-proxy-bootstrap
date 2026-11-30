@@ -1,6 +1,11 @@
 type Details = Record<string, string | number>
 type Translate = (key: string, values?: Details) => string
 
+export interface UiError {
+  cause: unknown
+  fallbackKey: string
+}
+
 export class ManagerActionError extends Error {
   constructor(message: string, readonly code?: string, readonly details: Details = {}) {
     super(message)
@@ -27,6 +32,10 @@ export function formatManagerError(cause: unknown, fallback: string, t: Translat
         return t('Could not check port {port} on {host}. Check SSH connectivity and that Bash and timeout are available, then retry. No files or scheduled tasks were changed.', cause.details)
       case 'PROXY_VERIFICATION_FAILED':
         return t('SSH login succeeded, but the proxy check through {host}:{port} failed. Check the local Clash proxy at {localProxy}, SSH forwarding permissions, and access to the health endpoints, then retry.', cause.details)
+      case 'LOCAL_PROXY_OFFLINE':
+        return t('Local Clash proxy is not listening on {localProxy}. Start Clash and retry.', cause.details)
+      case 'TARGET_ALREADY_EXISTS':
+        return t('Target {name} already exists. Choose a different target name.', cause.details)
       case 'DUPLICATE_IDENTITY':
         return t('Configuration error: two targets share the same SSH private key. Each target must use its own private key. Run proxy-manager.ps1 doctor for details.')
       case 'CONFIG_INVALID':
@@ -34,13 +43,25 @@ export function formatManagerError(cause: unknown, fallback: string, t: Translat
       case 'ELEVATION_REQUIRED':
         return t('Administrator privileges are required to modify scheduled tasks. Reopen the manager with Open-ProxyManager.vbs and approve UAC.')
       case 'BOOTSTRAP_IDENTITY_INVALID':
-        return t('The existing SSH private key path is invalid or outside your user profile directory. Select a valid local private key file and retry.')
+        return t('The existing SSH private key path is invalid, missing, or outside your user profile directory. Select a valid local private key file and retry.')
       case 'HOST_KEY_NOT_TRUSTED':
         return t('The SSH host key for {destination} is not trusted yet. Verify the host fingerprint first or use interactive SSH setup once.', cause.details)
       case 'BOOTSTRAP_AUTH_FAILED':
         return t('The existing SSH private key could not authenticate to {destination}. Ensure it is authorized on the server and loaded in ssh-agent if passphrase-protected.', cause.details)
       case 'BOOTSTRAP_TIMEOUT':
         return t('Timed out while deploying the dedicated SSH key to {destination}. Check SSH connectivity and retry.', cause.details)
+      case 'BOOTSTRAP_SSH_FAILED':
+        return t('Failed to deploy the dedicated SSH key to {destination}. Check SSH connectivity and server permissions, then retry.', cause.details)
+      case 'SSH_AUTH_REQUIRED':
+        return t('SSH key authentication is not ready yet. Open SSH setup or deploy using an existing authorized key.')
+      case 'WHATIF_NOT_SUPPORTED':
+      case 'INVALID_COMMAND':
+      case 'ORIGIN_REJECTED':
+      case 'REQUEST_TOO_LARGE':
+      case 'INVALID_REQUEST':
+      case 'INVALID_JSON':
+      case 'REQUEST_FAILED':
+        return cause.message || fallback
     }
   }
   return cause instanceof Error ? cause.message : fallback

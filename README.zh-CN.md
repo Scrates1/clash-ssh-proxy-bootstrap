@@ -5,7 +5,7 @@
   <h1>Clash SSH Proxy Manager</h1>
   <p><strong>在 Windows 上，用一个清晰的本地 UI 管理远程 Linux 主机的 Clash SSH 代理隧道。</strong></p>
   <p>
-    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.2.0/clash-ssh-proxy-bootstrap-1.2.0.zip"><strong>下载 v1.2.0 ZIP</strong></a>
+    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip"><strong>下载 v1.3.0 ZIP</strong></a>
     ·
     <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest">所有发行版</a>
     ·
@@ -47,15 +47,14 @@
 
 ### 1. 下载并启动
 
-1. 下载 [clash-ssh-proxy-bootstrap-1.2.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.2.0/clash-ssh-proxy-bootstrap-1.2.0.zip)（或访问 [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)）并解压。
+1. 下载 [clash-ssh-proxy-bootstrap-1.3.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip)（或访问 [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)）并解压。
 2. 保持 `Open-ProxyManager.vbs`、`web/dist` 和其他文件的目录结构不变。
 3. 双击 `Open-ProxyManager.vbs`。
 4. 出现 Windows UAC 提示时选择“是”，随后管理器会打开本机 React UI。
 
-普通使用不需要 npm、Node.js、Docker、数据库或额外的 Web 服务器。`Open-ProxyManager.cmd`
-可以作为备用入口，但优先使用 VBS 以避免黑色窗口闪烁。
+普通使用不需要 npm、Node.js、Docker、数据库或额外的 Web 服务器。
 
-关闭窗口（点击右上角 `X`）时：如果后台仍有活跃的代理任务，程序会自动最小化到任务栏右下角系统托盘（单击托盘图标可重新打开，右键可选择**退出托盘并保持后台代理运行**，或**停止所有代理并退出**）；若后台无活跃任务，则自动退出托盘释放资源。
+关闭窗口（点击右上角 `X`）时，管理器会保留在任务栏右下角系统托盘中常驻，不会中断已启用的后台隧道（单击托盘图标可重新打开，右键可选择**禁用所有隧道**、**禁用所有隧道并退出**或**仅退出托盘（保持隧道运行）**）。
 
 ### 2. 确认运行前置条件
 
@@ -151,9 +150,9 @@ proxy_on           # 在当前终端重新开启代理变量
 
 ## 常见问题
 
-### 日常使用哪个启动入口？关闭网页后怎么重新打开？
+### 日常如何启动？关闭网页后怎么重新打开？
 
-日常使用 `Open-ProxyManager.vbs` 即可（`Open-ProxyManager-React.vbs` 打开的是同一界面）。关闭窗口（`X`）时若有活跃后台隧道会自动最小化到系统托盘，不会停止隧道；单击托盘图标或再次双击 `Open-ProxyManager.vbs` 即可重新打开界面。
+直接双击 `Open-ProxyManager.vbs` 即可。关闭窗口（`X`）时若有活跃后台隧道会自动最小化到系统托盘，不会停止隧道；单击托盘图标或再次双击 `Open-ProxyManager.vbs` 即可重新打开界面。
 
 ### 需要部署吗？
 

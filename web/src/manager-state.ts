@@ -108,6 +108,14 @@ export function newTargetId() {
   return 'tgt-' + uuid
 }
 
+export function isTargetActivelyRunning(target: Target): boolean {
+  return target.enabled && !['Ready', 'Disabled'].includes(target.taskState)
+}
+
+export function getTargetToggleCommand(target: Target): 'enable' | 'disable' {
+  return isTargetActivelyRunning(target) ? 'disable' : 'enable'
+}
+
 export function targetToForm(target?: Target): TargetForm {
   return {
     id: target?.id ?? newTargetId(), name: target?.name ?? '', host: target?.host ?? '', user: target?.user ?? '', sshPort: target?.sshPort ?? 22,

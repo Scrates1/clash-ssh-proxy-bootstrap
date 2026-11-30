@@ -2,6 +2,31 @@
 set -euo pipefail
 
 purge=false
+temp_files=()
+
+cleanup_temp_files() {
+    (( ${#temp_files[@]} > 0 )) || return 0
+    local file
+    for file in "${temp_files[@]}"; do
+        [[ -n "$file" ]] && rm -f -- "$file"
+    done
+}
+trap cleanup_temp_files EXIT
+
+copy_file_mode() {
+    local reference_file="$1"
+    local target_file="$2"
+    if chmod --reference="$reference_file" "$target_file" 2>/dev/null; then
+        return 0
+    fi
+    local mode=""
+    if mode="$(stat -c '%a' "$reference_file" 2>/dev/null)" && [[ -n "$mode" ]]; then
+        chmod "$mode" "$target_file"
+        return 0
+    fi
+    chmod 644 "$target_file"
+}
+
 case "${1:-}" in
     "") ;;
     --purge) purge=true ;;
@@ -95,12 +120,13 @@ remove_proxy_blocks() {
     resolved_file="$(resolve_startup_file "$startup_file")"
     has_proxy_marker "$resolved_file" || return 0
     clean_file="$(mktemp "${resolved_file}.clean.XXXXXX")"
+    temp_files+=("$clean_file")
     if ! filter_proxy_blocks "$resolved_file" "$clean_file"; then
         rm -f -- "$clean_file"
         echo "Refusing to edit malformed managed block in $startup_file" >&2
         return 1
     fi
-    chmod --reference="$resolved_file" "$clean_file"
+    copy_file_mode "$resolved_file" "$clean_file"
     mv -f -- "$clean_file" "$resolved_file"
 }
 

@@ -37,7 +37,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set('X-Proxy-Manager-Token', sessionToken)
   }
   if (init?.body) {
-    headers.set('Content-Type', 'application/json')
+    headers.set('Content-Type', 'application/json; charset=utf-8')
   }
 
   const tracksBusyHost = path !== '/api/heartbeat' && path !== '/api/update'
