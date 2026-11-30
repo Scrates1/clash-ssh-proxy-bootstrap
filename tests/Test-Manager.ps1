@@ -10,7 +10,6 @@ $englishHelpDocument = Join-Path $repoRoot 'docs\WINDOWS-UI.en-US.md'
 $architectureDocument = Join-Path $repoRoot 'docs\ARCHITECTURE.zh-CN.md'
 $englishArchitectureDocument = Join-Path $repoRoot 'docs\ARCHITECTURE.en-US.md'
 $versionFile = Join-Path $repoRoot 'VERSION'
-$launcherCmd = Join-Path $repoRoot 'Open-ProxyManager.cmd'
 $launcherVbs = Join-Path $repoRoot 'Open-ProxyManager.vbs'
 
 function Assert-PowerShellParses {
@@ -913,13 +912,12 @@ foreach ($interactiveConsoleMarker in @(
     }
 }
 
-$launcherCmdSource = Get-Content -Raw -LiteralPath $launcherCmd
-$launcherVbsSource = Get-Content -Raw -LiteralPath $launcherVbs
-if (-not $launcherCmdSource.Contains('wscript.exe') -or
-    -not $launcherCmdSource.Contains('Open-ProxyManager.vbs') -or
-    $launcherCmdSource.Contains('powershell.exe')) {
-    throw 'CMD compatibility launcher does not immediately hand off to WScript'
+foreach ($legacyLauncher in @('Open-ProxyManager.cmd', 'Open-ProxyManager-React.vbs', 'Open-ProxyManager-React.cmd')) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot $legacyLauncher)) {
+        throw "Redundant root launcher should not exist: $legacyLauncher"
+    }
 }
+$launcherVbsSource = Get-Content -Raw -LiteralPath $launcherVbs
 foreach ($launcherMarker in @(
     'shell.Run(commandLine, 0, waitForExit)',
     '-WindowStyle Hidden',

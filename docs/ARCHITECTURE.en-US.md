@@ -21,10 +21,7 @@ At runtime the system separates the **Management Control Plane** from the **Tunn
 
 ```text
 clash-ssh-proxy-bootstrap/
-├── Open-ProxyManager.vbs          # Default windowless launcher and smoke-test forwarder
-├── Open-ProxyManager-React.vbs    # Explicit fallback VBS launcher for the React UI
-├── Open-ProxyManager.cmd          # CMD compatibility wrapper handing off to VBS
-├── Open-ProxyManager-React.cmd    # Explicit fallback CMD wrapper for the React UI
+├── Open-ProxyManager.vbs          # Official windowless desktop launcher and smoke-test forwarder
 ├── proxy-manager.ps1              # CLI parameter binding, mutation lock, and command orchestration
 ├── proxy-manager-react-host.ps1   # Loopback HTTP API, static asset host, and browser session bridge
 ├── config.schema.json             # JSON Schema contract for configuration files

@@ -21,10 +21,7 @@ Clash SSH Proxy Manager 是运行在 Windows 控制端上的本地代理隧道�
 
 ```text
 clash-ssh-proxy-bootstrap/
-├── Open-ProxyManager.vbs          # 默认无黑框启动器与 smoke-test 转发
-├── Open-ProxyManager-React.vbs    # React 界面显式备用 VBS 启动器
-├── Open-ProxyManager.cmd          # 转交 VBS 的 CMD 兼容入口
-├── Open-ProxyManager-React.cmd    # React 界面显式备用 CMD 入口
+├── Open-ProxyManager.vbs          # 官方无黑框桌面启动入口与 smoke-test 转发
 ├── proxy-manager.ps1              # CLI 参数绑定、跨进程锁与命令编排入口
 ├── proxy-manager-react-host.ps1   # 回环 HTTP API、静态资源宿主与浏览器会话管理
 ├── config.schema.json             # 配置文件 JSON Schema 契约

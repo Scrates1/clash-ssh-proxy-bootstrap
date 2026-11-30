@@ -54,8 +54,7 @@ one target does not affect the others.
 3. Double-click `Open-ProxyManager.vbs`.
 4. Approve the Windows UAC prompt; the local React UI opens automatically.
 
-Normal use does not require npm, Node.js, Docker, a database, or a separate web server. `Open-ProxyManager.cmd`
-is available as a fallback launcher, though VBS is preferred to avoid a brief console flash.
+Normal use does not require npm, Node.js, Docker, a database, or a separate web server.
 
 When you close the window (`X`), the manager stays resident in the Windows system tray without stopping
 active tunnels (click the tray icon to reopen; right-click for **Disable All Tunnels**,
@@ -160,9 +159,9 @@ Every operation is also available through `proxy-manager.ps1` as the single sour
 
 ## FAQ
 
-### Which launcher should I use, and how do I reopen the window?
+### How do I launch or reopen the window?
 
-Use `Open-ProxyManager.vbs` (`Open-ProxyManager-React.vbs` opens the same interface). Closing the window (`X`)
+Double-click `Open-ProxyManager.vbs`. Closing the window (`X`)
 minimizes to the Windows system tray when background tunnels are active, and never stops enabled tunnels.
 Click the tray icon or double-click `Open-ProxyManager.vbs` again at any time to reopen the UI.
 

@@ -112,6 +112,7 @@ jobs:
           git archive --format=zip --prefix="${prefix}/" --output="${archive}" HEAD
           entries="$(unzip -Z1 "${archive}")"
           for required in \
+            "${prefix}/Open-ProxyManager.vbs" \
             "${prefix}/proxy-manager.ps1" \
             "${prefix}/proxy-manager-react-host.ps1" \
             "${prefix}/src/ui/Bridge.ps1" \
