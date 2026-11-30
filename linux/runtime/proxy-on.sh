@@ -5,6 +5,7 @@ _clash_ssh_config="$HOME/.config/clash-ssh-proxy/config.sh"
 if [ ! -r "$_clash_ssh_config" ]; then
     echo "clash-ssh-proxy: missing $_clash_ssh_config" >&2
     unset _clash_ssh_config
+    # shellcheck disable=SC2317
     return 1 2>/dev/null || exit 1
 fi
 

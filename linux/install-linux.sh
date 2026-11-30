@@ -198,11 +198,14 @@ update_startup_file() {
     fi
 
     {
-        printf '%s\n' '# >>> clash-ssh-proxy >>>'
-        printf '%s\n' 'if [ -r "$HOME/.config/clash-ssh-proxy/shell-init.sh" ]; then'
-        printf '%s\n' '    . "$HOME/.config/clash-ssh-proxy/shell-init.sh"'
-        printf '%s\n' 'fi'
-        printf '%s\n\n' '# <<< clash-ssh-proxy <<<'
+        cat <<'EOF'
+# >>> clash-ssh-proxy >>>
+if [ -r "$HOME/.config/clash-ssh-proxy/shell-init.sh" ]; then
+    . "$HOME/.config/clash-ssh-proxy/shell-init.sh"
+fi
+# <<< clash-ssh-proxy <<<
+
+EOF
         cat -- "$clean_file"
     } > "$final_file"
 
