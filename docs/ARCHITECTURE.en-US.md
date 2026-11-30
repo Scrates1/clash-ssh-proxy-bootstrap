@@ -54,9 +54,10 @@ clash-ssh-proxy-bootstrap/
 │   │   ├── Remote.ps1             # Staged Linux installer upload, remote port preflight, proxy health probes
 │   │   └── Operations.ps1         # Target install/rollback, enable/disable, reconcile, and status reporting
 │   └── ui/
-│       ├── Bootstrap.ps1          # Elevation check, single-instance mutex, system tray, UI child tracking
-│       ├── Http.ps1               # Static path traversal guards, Origin/body validation, CSP headers, smoke test
-│       └── UpdateCheck.ps1        # 12-hour cached GitHub Releases update checker with local Clash proxy fallback
+│       ├── Bootstrap.ps1          # Pre-elevation wakeup, Medium-IL browser launch, system tray, UI child tracking
+│       ├── Bridge.ps1             # Non-blocking async CLI subprocess scheduler, state coalescing, action queue
+│       ├── Http.ps1               # Static path traversal guards, Origin/UTF-8 body validation, CSP headers, smoke test
+│       └── UpdateCheck.ps1        # 12-hour cached GitHub Releases update checker with negative backoff & Clash fallback
 ├── linux/
 │   ├── install-linux.sh           # Linux startup validation, one-time backup, runtime install, atomic updates
 │   ├── uninstall-linux.sh         # Managed startup-block removal and directory archive or --purge cleanup
@@ -97,8 +98,9 @@ The unified frontend check is `cd web; npm run check`, which runs ESLint, Vitest
   - Existing targets cannot change `host` or `user` in place (`Assert-TargetConnectionUnchanged` rejects edits with `TARGET_CONNECTION_CHANGE_NOT_SUPPORTED` before any tool, network, or task side effects). Changing servers or accounts requires removing the old target first so its remote integration and task are cleaned up. During this in-place check, `host` is compared case-insensitively (`OrdinalIgnoreCase`) while Linux `user` is compared strictly case-sensitively (`Ordinal`).
   - `host + remoteProxyPort` is also unique across all targets on the same host (`REMOTE_PROXY_PORT_ASSIGNED`): loopback ports (`127.0.0.1:<port>`) belong to the Linux network namespace of the host rather than an individual user account, so two accounts on the same machine cannot share a tunnel listening port.
 - **Field update semantics**: Passing an explicit empty `NoProxyExtra` clears saved entries, whereas omitting the parameter preserves existing entries. When other targets already exist, single-target `add`, `adopt`, or `update` commands refuse to override the shared `LocalProxyHost` or `LocalProxyPort`; shared proxy changes must run through `update-all`.
-- **Cross-process mutation lock vs. segmented `reconcile` lock**:
-  - Mutating commands (`add`, `adopt`, `prepare-ssh`, `bootstrap-key`, `enable`, `disable`, `update`, `update-all`, `install-all`, `remove`) acquire a named mutex `Local\ClashSshProxy.Config.<sha256(canonicalPath)>` in `proxy-manager.ps1` and write UTF-8 (no BOM) atomically via `.tmp.$PID` rename.
+- **Cross-process mutation lock vs. per-key and segmented `reconcile` locks**:
+  - Config-mutating commands (`add`, `adopt`, `enable`, `disable`, `update`, `update-all`, `install-all`, `remove`) acquire a named mutex `Local\ClashSshProxy.Config.<sha256(canonicalPath)>` in `proxy-manager.ps1` and write UTF-8 (no BOM) atomically via `[IO.File]::Replace`.
+  - `prepare-ssh` and `bootstrap-key` do not write `config.json`; instead they coordinate key creation through a per-identity mutex `Local\ClashSshProxy.Key.<sha256(canonicalIdentityPath)>` so interactive password prompts never block status or unrelated target actions.
   - `reconcile` intentionally avoids holding a top-level lock while waiting for the local Clash port to come online; once Clash is reachable, it acquires short per-target locks sequentially and re-reads the latest config before restarting stopped enabled tasks.
 
 ## Security and Session Lifecycle Boundaries
@@ -125,14 +127,12 @@ The unified frontend check is `cd web; npm run check`, which runs ESLint, Vitest
 2. **Task ownership safety**: `Tunnel.ps1` verifies task ownership through its managed description marker or launcher path and never uses `-Force` to overwrite an unrelated scheduled task. Renaming a task stops and unregisters the old task before registering the replacement.
 3. **Exact SSH process matching**: `TunnelProcess.ps1` parses the full `Win32_Process` command line for `ssh.exe` and matches executable, `-N -T`, identity path, SSH port, exact `-R 127.0.0.1:...` forward specification, keepalive/batch flags, and `user@host`, preventing accidental termination of unrelated user SSH sessions.
 4. **Install and batch-update rollback**:
-   - If task registration, tunnel startup, end-to-end proxy verification, or config persistence fails, the newly registered task and `.vbs` launcher are stopped and removed.
-   - First-time `add` also rolls back the newly installed Linux shell integration, whereas a failed `update` leaves existing remote runtime files in place for retry without keeping a broken new tunnel active.
-   - `config.json` is saved only after verification succeeds; if any target fails during `update-all` or `install-all`, every target already updated in that run is rolled back and stopped so persisted config and active tasks stay consistent.
+   - First-time `add` stops and removes the newly registered task, `.vbs` launcher, and newly installed Linux shell integration on failure.
+   - A failed `update` restores the previous remote runtime parameters and re-registers the previous scheduled task without recursive compensation; if any target fails during `update-all` or `install-all`, already updated targets are rolled back in reverse order so persisted config and active tasks stay consistent.
 5. **Removal order (`remove`)**:
-   - **First**, runs remote `uninstall-linux.sh --purge` and atomically strips the exact matching `key_type + key_data` from a regular `~/.ssh/authorized_keys` file (unless `-SkipRemoteUninstall` is explicitly supplied for an unreachable host);
-   - **Second**, stops and unregisters the Windows scheduled task and removes its `%ProgramData%\ClashSshProxy\tasks` launcher;
-   - **Third**, when `-DeleteIdentityFile` is requested, deletes the local private key and `.pub` file only if `identityManaged` is true and the path matches the managed key directory (external keys are never deleted, and `-DeleteIdentityFile` is rejected when `-SkipRemoteUninstall` is set);
-   - **Finally**, updates and saves `config.json`.
+   - **First**, stops the Windows scheduled task; when remote cleanup is enabled, persists `enabled = false` before running remote `uninstall-linux.sh --purge` and (only when `identityManaged` is true) atomically stripping the matching `key_type + key_data` from `~/.ssh/authorized_keys` (external keys are never removed from `authorized_keys`);
+   - **Second**, unregisters the Windows scheduled task, removes its `%ProgramData%\ClashSshProxy\tasks` launcher, and saves `config.json`;
+   - **Finally**, when `-DeleteIdentityFile` is requested, deletes the local managed private key and `.pub` file under the per-identity mutex (including when `-SkipRemoteUninstall` is explicitly supplied for a decommissioned host; external keys are never deleted).
 6. **Atomic Linux startup-file updates**: `linux/install-linux.sh` and `uninstall-linux.sh` validate `.bashrc` and the selected login file (`.bash_profile`, `.bash_login`, or `.profile`) before writing. Symlinks to regular files are resolved and atomically updated at their target path so symlink nodes remain intact; dangling symlinks, non-regular files, symlinked backups or managed outputs, and malformed `# >>> clash-ssh-proxy >>>` markers fail closed (`tests/test-linux.sh`).
 
 ## One-Click SSH Bootstrap and Privacy Boundaries

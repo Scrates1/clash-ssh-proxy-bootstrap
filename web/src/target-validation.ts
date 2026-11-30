@@ -1,5 +1,8 @@
 import type { Target, TargetForm } from './types'
 
+// Escapes '-' inside the character class so HTML <input pattern> compiles cleanly under RegExp /v (unicodeSets).
+export const TARGET_NAME_HTML_PATTERN = '[A-Za-z0-9][A-Za-z0-9._\\-]*'
+
 function otherTargetsOnHost(form: TargetForm, targets: Target[]) {
   const host = form.host.trim().toLowerCase()
   return targets.filter((target) => target.id !== form.id && target.host.trim().toLowerCase() === host)

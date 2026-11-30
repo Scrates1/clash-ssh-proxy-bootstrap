@@ -1,4 +1,4 @@
-# Periodic GitHub Release update checker with 12-hour local caching and local Clash proxy support.
+# Periodic GitHub Release update checker with 12-hour positive caching, 30-minute failure backoff, and local Clash proxy support.
 
 $script:CanonicalReleasesUrl = 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest'
 $script:DefaultReleasesApiUrl = 'https://api.github.com/repos/Scrates1/clash-ssh-proxy-bootstrap/releases/latest'
@@ -75,8 +75,8 @@ function Resolve-SafeReleaseUrl {
 function Get-ManagerUpdateCachePath {
     param([string]$ConfigPath)
 
-    $expanded = [Environment]::ExpandEnvironmentVariables($ConfigPath)
-    $parent = Split-Path -Parent ([IO.Path]::GetFullPath($expanded))
+    $resolved = Resolve-ManagerPath -Path $ConfigPath
+    $parent = Split-Path -Parent $resolved
     return Join-Path $parent 'update-check.json'
 }
 
@@ -101,41 +101,11 @@ function Write-ManagerUpdateCache {
     )
 
     try {
-        $parent = Split-Path -Parent $CachePath
-        if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-            New-Item -ItemType Directory -Path $parent -Force | Out-Null
-        }
-        $tempPath = "$CachePath.$PID.tmp"
-        $encoding = New-Object System.Text.UTF8Encoding($false)
         $json = ConvertTo-Json -InputObject ([pscustomobject]$Entry) -Depth 4 -Compress
-        try {
-            [IO.File]::WriteAllText($tempPath, "$json`n", $encoding)
-            Move-Item -LiteralPath $tempPath -Destination $CachePath -Force
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath -PathType Leaf) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Write-AtomicUtf8File -Path $CachePath -Content $json -LineEnding "`n"
     }
     catch {
         # Update cache persistence is best-effort and must never break the UI.
-    }
-}
-
-function Test-UpdateProxyListener {
-    param([string]$HostName, [int]$PortNumber)
-
-    $client = New-Object System.Net.Sockets.TcpClient
-    try {
-        $connectTask = $client.ConnectAsync($HostName, $PortNumber)
-        return $connectTask.Wait(400) -and $client.Connected
-    }
-    catch {
-        return $false
-    }
-    finally {
-        $client.Dispose()
     }
 }
 
@@ -216,8 +186,9 @@ function Get-LatestGitHubReleaseInfo {
 
     $proxyInfo = Get-ConfiguredUpdateProxy $ConfigPath
     $proxyCandidates = @()
-    if (Test-UpdateProxyListener $proxyInfo.Host $proxyInfo.Port) {
-        $proxyCandidates += "http://$($proxyInfo.Host):$($proxyInfo.Port)"
+    if (Test-LocalTcpEndpoint -HostName $proxyInfo.Host -Port $proxyInfo.Port -TimeoutMilliseconds 400) {
+        $proxyEndpoint = Format-HostPort -HostName $proxyInfo.Host -Port $proxyInfo.Port
+        $proxyCandidates += "http://$proxyEndpoint"
     }
     $proxyCandidates += $null
 
@@ -251,12 +222,63 @@ function Get-LatestGitHubReleaseInfo {
         return $null
     }
     $rawUrl = if ($null -ne $payload.PSObject.Properties['html_url']) { [string]$payload.html_url } else { '' }
-    $publishedAt = if ($null -ne $payload.PSObject.Properties['published_at'] -and $null -ne $payload.published_at) { [string]$payload.published_at } else { '' }
+    $publishedAt = if ($null -ne $payload.PSObject.Properties['published_at'] -and $null -ne $payload.published_at) { ConvertTo-IsoUtcString $payload.published_at } else { '' }
     return [pscustomobject]@{
         LatestVersion = $latestVersion
         ReleaseUrl = Resolve-SafeReleaseUrl $rawUrl
         PublishedAt = $publishedAt
     }
+}
+
+function ConvertTo-IsoUtcString {
+    param([AllowNull()]$Value)
+
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [DateTime]) {
+        $utc = if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
+            [DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+        }
+        else {
+            $Value.ToUniversalTime()
+        }
+        return $utc.ToString('o')
+    }
+    if ($Value -is [DateTimeOffset]) {
+        return $Value.ToUniversalTime().ToString('o')
+    }
+    return ([string]$Value).Trim()
+}
+
+function Test-ManagerUpdateCacheFresh {
+    param(
+        [string]$ConfigPath,
+        [int]$CacheTtlSeconds = 43200,
+        [int]$FailureBackoffSeconds = 1800
+    )
+
+    $cachePath = Get-ManagerUpdateCachePath $ConfigPath
+    $cached = Read-ManagerUpdateCache $cachePath
+    if ($null -eq $cached) { return $false }
+
+    $cachedVersion = if ($null -ne $cached.PSObject.Properties['latestVersion']) { ConvertTo-NormalizedReleaseVersion ([string]$cached.latestVersion) } else { $null }
+    $checkedAt = if ($null -ne $cached.PSObject.Properties['checkedAt']) { ConvertTo-IsoUtcString $cached.checkedAt } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($cachedVersion) -and -not [string]::IsNullOrWhiteSpace($checkedAt)) {
+        $parsedTime = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($checkedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedTime)) {
+            $age = ([DateTimeOffset]::UtcNow - $parsedTime).TotalSeconds
+            if ($age -ge 0 -and $age -lt $CacheTtlSeconds) { return $true }
+        }
+    }
+
+    $failedAt = if ($null -ne $cached.PSObject.Properties['failedAt']) { ConvertTo-IsoUtcString $cached.failedAt } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($failedAt)) {
+        $parsedFail = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($failedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedFail)) {
+            $failAge = ([DateTimeOffset]::UtcNow - $parsedFail).TotalSeconds
+            if ($failAge -ge 0 -and $failAge -lt $FailureBackoffSeconds) { return $true }
+        }
+    }
+    return $false
 }
 
 function Get-ManagerUpdateStatus {
@@ -265,6 +287,7 @@ function Get-ManagerUpdateStatus {
         [switch]$Force,
         [switch]$SkipNetwork,
         [int]$CacheTtlSeconds = 43200,
+        [int]$FailureBackoffSeconds = 1800,
         [string]$ApiUrl = $script:DefaultReleasesApiUrl,
         [string]$RepositoryRoot = $script:RepositoryRoot
     )
@@ -288,38 +311,62 @@ function Get-ManagerUpdateStatus {
         ConvertTo-NormalizedReleaseVersion ([string]$cached.latestVersion)
     } else { $null }
     $cachedCheckedAt = if ($null -ne $cached -and $null -ne $cached.PSObject.Properties['checkedAt']) {
-        [string]$cached.checkedAt
+        ConvertTo-IsoUtcString $cached.checkedAt
+    } else { '' }
+    $cachedFailedAt = if ($null -ne $cached -and $null -ne $cached.PSObject.Properties['failedAt']) {
+        ConvertTo-IsoUtcString $cached.failedAt
     } else { '' }
     $cachedUrl = if ($null -ne $cached -and $null -ne $cached.PSObject.Properties['releaseUrl']) {
         Resolve-SafeReleaseUrl ([string]$cached.releaseUrl)
     } else { $script:CanonicalReleasesUrl }
     $cachedPublishedAt = if ($null -ne $cached -and $null -ne $cached.PSObject.Properties['publishedAt']) {
-        [string]$cached.publishedAt
+        ConvertTo-IsoUtcString $cached.publishedAt
     } else { '' }
 
-    if (-not $Force -and -not [string]::IsNullOrWhiteSpace($cachedVersion) -and -not [string]::IsNullOrWhiteSpace($cachedCheckedAt)) {
-        $parsedTime = [DateTimeOffset]::MinValue
-        if ([DateTimeOffset]::TryParse($cachedCheckedAt, [ref]$parsedTime)) {
-            $ageSeconds = ([DateTimeOffset]::UtcNow - $parsedTime).TotalSeconds
-            if ($ageSeconds -ge 0 -and $ageSeconds -lt $CacheTtlSeconds) {
-                return [ordered]@{
-                    currentVersion = $currentVersion
-                    latestVersion = $cachedVersion
-                    updateAvailable = Test-NewerManagerVersion $cachedVersion $currentVersion
-                    releaseUrl = $cachedUrl
-                    publishedAt = $cachedPublishedAt
-                    checkedAt = $cachedCheckedAt
-                    checkFailed = $false
+    if (-not $Force) {
+        if (-not [string]::IsNullOrWhiteSpace($cachedVersion) -and -not [string]::IsNullOrWhiteSpace($cachedCheckedAt)) {
+            $parsedTime = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($cachedCheckedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedTime)) {
+                $ageSeconds = ([DateTimeOffset]::UtcNow - $parsedTime).TotalSeconds
+                if ($ageSeconds -ge 0 -and $ageSeconds -lt $CacheTtlSeconds) {
+                    return [ordered]@{
+                        currentVersion = $currentVersion
+                        latestVersion = $cachedVersion
+                        updateAvailable = Test-NewerManagerVersion $cachedVersion $currentVersion
+                        releaseUrl = $cachedUrl
+                        publishedAt = $cachedPublishedAt
+                        checkedAt = $cachedCheckedAt
+                        checkFailed = $false
+                    }
+                }
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($cachedFailedAt)) {
+            $parsedFailed = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($cachedFailedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedFailed)) {
+                $failAge = ([DateTimeOffset]::UtcNow - $parsedFailed).TotalSeconds
+                if ($failAge -ge 0 -and $failAge -lt $FailureBackoffSeconds) {
+                    $fallbackVer = if (-not [string]::IsNullOrWhiteSpace($cachedVersion)) { $cachedVersion } else { $currentVersion }
+                    return [ordered]@{
+                        currentVersion = $currentVersion
+                        latestVersion = $fallbackVer
+                        updateAvailable = Test-NewerManagerVersion $fallbackVer $currentVersion
+                        releaseUrl = $cachedUrl
+                        publishedAt = $cachedPublishedAt
+                        checkedAt = $cachedCheckedAt
+                        checkFailed = $false
+                    }
                 }
             }
         }
     }
 
     $live = Get-LatestGitHubReleaseInfo -ConfigPath $ConfigPath -CurrentVersion $currentVersion -ApiUrl $ApiUrl
+    $nowIso = (Get-Date).ToUniversalTime().ToString('o')
     if ($null -ne $live) {
-        $nowIso = (Get-Date).ToUniversalTime().ToString('o')
         Write-ManagerUpdateCache -CachePath $cachePath -Entry @{
             checkedAt = $nowIso
+            failedAt = ''
             latestVersion = $live.LatestVersion
             releaseUrl = $live.ReleaseUrl
             publishedAt = $live.PublishedAt
@@ -333,6 +380,14 @@ function Get-ManagerUpdateStatus {
             checkedAt = $nowIso
             checkFailed = $false
         }
+    }
+
+    Write-ManagerUpdateCache -CachePath $cachePath -Entry @{
+        checkedAt = $cachedCheckedAt
+        failedAt = $nowIso
+        latestVersion = if (-not [string]::IsNullOrWhiteSpace($cachedVersion)) { $cachedVersion } else { '' }
+        releaseUrl = $cachedUrl
+        publishedAt = $cachedPublishedAt
     }
 
     $fallbackVersion = if (-not [string]::IsNullOrWhiteSpace($cachedVersion)) { $cachedVersion } else { $currentVersion }

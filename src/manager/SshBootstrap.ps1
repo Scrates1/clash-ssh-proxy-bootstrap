@@ -5,7 +5,7 @@ function Assert-SshKeygen {
     if ($null -eq $sshKeygen) {
         throw 'ssh-keygen.exe was not found. Install the Windows OpenSSH Client feature.'
     }
-    return $sshKeygen.Source
+    return Resolve-SystemExecutable -SystemRelativePath 'OpenSSH\ssh-keygen.exe' -FallbackCommandName 'ssh-keygen.exe'
 }
 
 function Invoke-SshKeygen {
@@ -33,13 +33,17 @@ function Invoke-SshKeygen {
             throw "$Description did not start"
         }
         $process.StandardInput.Close()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(15000)) {
             try { $process.Kill() } catch {}
             [void]$process.WaitForExit(2000)
             throw "$Description timed out"
         }
-        $stdout = $process.StandardOutput.ReadToEnd()
-        $stderr = $process.StandardError.ReadToEnd()
+        [void]$stdoutTask.Wait(2000)
+        [void]$stderrTask.Wait(2000)
+        $stdout = if ($stdoutTask.IsCompleted) { $stdoutTask.Result } else { '' }
+        $stderr = if ($stderrTask.IsCompleted) { $stderrTask.Result } else { '' }
         if ($process.ExitCode -ne 0) {
             $detail = $stderr.Trim()
             if ([string]::IsNullOrWhiteSpace($detail)) {
@@ -64,28 +68,7 @@ function Write-SshPublicKeyFile {
         -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "SSH public-key path is not a file: $Path"
     }
-    $parent = Split-Path -Parent $Path
-    $leaf = Split-Path -Leaf $Path
-    $temporaryPath = Join-Path $parent (
-        ".$leaf.clash-ssh-proxy.$PID.$([guid]::NewGuid().ToString('N')).tmp"
-    )
-    try {
-        [IO.File]::WriteAllText(
-            $temporaryPath,
-            "$PublicKey`n",
-            (New-Object Text.UTF8Encoding($false))
-        )
-        if ((Test-Path -LiteralPath $Path) -and
-            -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-            throw "SSH public-key path changed while it was being written: $Path"
-        }
-        Move-Item -LiteralPath $temporaryPath -Destination $Path -Force
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
-            Remove-Item -LiteralPath $temporaryPath -Force
-        }
-    }
+    Write-AtomicUtf8File -Path $Path -Content $PublicKey -LineEnding "`n"
 }
 
 function ConvertTo-NormalizedSshPublicKey {
@@ -114,94 +97,102 @@ function Initialize-SshIdentity {
     $publicKeyPath = "$identityPath.pub"
     $identityCreated = $false
     $publicKeyUpdated = $false
-    $publicKeyExistedBefore = Test-Path -LiteralPath $publicKeyPath -PathType Leaf
     $derivedPublicKey = $null
-    if ((Test-Path -LiteralPath $publicKeyPath) -and -not $publicKeyExistedBefore) {
-        throw "SSH public-key path is not a file: $publicKeyPath"
-    }
 
-    if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf)) {
-        if (-not $CreateIfMissing) {
-            throw "SSH identity file not found: $identityPath"
-        }
-        if (Test-Path -LiteralPath $identityPath) {
-            throw "SSH identity path is not a file: $identityPath"
-        }
-        if ($publicKeyExistedBefore) {
-            throw "SSH private key is missing but its public-key file already exists: $publicKeyPath. Move that file or select a different identity path."
+    $keyLock = Enter-KeyMutationLock -IdentityPath $identityPath
+    try {
+        $publicKeyExistedBefore = Test-Path -LiteralPath $publicKeyPath -PathType Leaf
+        if ((Test-Path -LiteralPath $publicKeyPath) -and -not $publicKeyExistedBefore) {
+            throw "SSH public-key path is not a file: $publicKeyPath"
         }
 
-        $parent = Split-Path -Parent $identityPath
-        if ([string]::IsNullOrWhiteSpace($parent)) {
-            throw "SSH identity path has no parent directory: $identityPath"
-        }
-        if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-            New-Item -ItemType Directory -Path $parent -Force | Out-Null
-        }
-
-        $identityLeaf = Split-Path -Leaf $identityPath
-        $temporaryIdentityPath = Join-Path $parent (
-            ".$identityLeaf.clash-ssh-proxy.$PID.$([guid]::NewGuid().ToString('N')).tmp"
-        )
-        $temporaryPublicKeyPath = "$temporaryIdentityPath.pub"
-        try {
-            [void](Invoke-SshKeygen `
-                -ArgumentList @('-q', '-t', 'ed25519', '-N', '', '-C', 'clash-ssh-proxy', '-f', $temporaryIdentityPath) `
-                -Description 'Create SSH identity')
-            if (-not (Test-Path -LiteralPath $temporaryIdentityPath -PathType Leaf) -or
-                -not (Test-Path -LiteralPath $temporaryPublicKeyPath -PathType Leaf)) {
-                throw 'ssh-keygen did not create a complete key pair'
+        if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf)) {
+            if (-not $CreateIfMissing) {
+                throw "SSH identity file not found: $identityPath"
             }
-
-            $derivedPublicKey = Invoke-SshKeygen `
-                -ArgumentList @('-y', '-P', '', '-f', $temporaryIdentityPath) `
-                -Description 'Verify new SSH identity'
-            $derivedPublicKey = ConvertTo-NormalizedSshPublicKey `
-                -PublicKey $derivedPublicKey `
-                -IdentityPath $identityPath
             if (Test-Path -LiteralPath $identityPath) {
-                throw "SSH identity path changed while it was being created: $identityPath. Retry the operation."
+                throw "SSH identity path is not a file: $identityPath"
+            }
+            if ($publicKeyExistedBefore) {
+                throw "SSH private key is missing but its public-key file already exists: $publicKeyPath. Move that file or select a different identity path."
             }
 
-            [IO.File]::Move($temporaryIdentityPath, $identityPath)
-            $identityCreated = $true
-        }
-        finally {
-            foreach ($temporaryPath in @($temporaryIdentityPath, $temporaryPublicKeyPath)) {
-                if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
-                    Remove-Item -LiteralPath $temporaryPath -Force
+            $parent = Split-Path -Parent $identityPath
+            if ([string]::IsNullOrWhiteSpace($parent)) {
+                throw "SSH identity path has no parent directory: $identityPath"
+            }
+            if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            }
+
+            $identityLeaf = Split-Path -Leaf $identityPath
+            $temporaryIdentityPath = Join-Path $parent (
+                ".$identityLeaf.clash-ssh-proxy.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+            )
+            $temporaryPublicKeyPath = "$temporaryIdentityPath.pub"
+            try {
+                [void](Invoke-SshKeygen `
+                    -ArgumentList @('-q', '-t', 'ed25519', '-N', '', '-C', 'clash-ssh-proxy', '-f', $temporaryIdentityPath) `
+                    -Description 'Create SSH identity')
+                if (-not (Test-Path -LiteralPath $temporaryIdentityPath -PathType Leaf) -or
+                    -not (Test-Path -LiteralPath $temporaryPublicKeyPath -PathType Leaf)) {
+                    throw 'ssh-keygen did not create a complete key pair'
+                }
+
+                $derivedPublicKey = Invoke-SshKeygen `
+                    -ArgumentList @('-y', '-P', '', '-f', $temporaryIdentityPath) `
+                    -Description 'Verify new SSH identity'
+                $derivedPublicKey = ConvertTo-NormalizedSshPublicKey `
+                    -PublicKey $derivedPublicKey `
+                    -IdentityPath $identityPath
+                if (Test-Path -LiteralPath $identityPath) {
+                    throw "SSH identity path changed while it was being created: $identityPath. Retry the operation."
+                }
+
+                [IO.File]::Move($temporaryIdentityPath, $identityPath)
+                $identityCreated = $true
+            }
+            finally {
+                foreach ($temporaryPath in @($temporaryIdentityPath, $temporaryPublicKeyPath)) {
+                    if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+                        Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
         }
-    }
 
-    if ($null -eq $derivedPublicKey) {
-        try {
-            $derivedPublicKey = Invoke-SshKeygen `
-                -ArgumentList @('-y', '-P', '', '-f', $identityPath) `
-                -Description 'Read SSH public key'
+        if ($null -eq $derivedPublicKey) {
+            try {
+                $derivedPublicKey = Invoke-SshKeygen `
+                    -ArgumentList @('-y', '-P', '', '-f', $identityPath) `
+                    -Description 'Read SSH public key'
+            }
+            catch {
+                throw "SSH identity must be readable without a passphrase for unattended reconnects: $identityPath. $($_.Exception.Message)"
+            }
         }
-        catch {
-            throw "SSH identity must be readable without a passphrase for unattended reconnects: $identityPath. $($_.Exception.Message)"
-        }
-    }
-    $derivedPublicKey = ConvertTo-NormalizedSshPublicKey `
-        -PublicKey $derivedPublicKey `
-        -IdentityPath $identityPath
+        $derivedPublicKey = ConvertTo-NormalizedSshPublicKey `
+            -PublicKey $derivedPublicKey `
+            -IdentityPath $identityPath
 
-    $existingPublicKey = if (Test-Path -LiteralPath $publicKeyPath -PathType Leaf) {
-        (Get-Content -Raw -LiteralPath $publicKeyPath).Trim()
-    } else {
-        ''
+        $existingPublicKey = if (Test-Path -LiteralPath $publicKeyPath -PathType Leaf) {
+            ([string](Get-Content -Raw -LiteralPath $publicKeyPath)).Trim()
+        }
+        else {
+            ''
+        }
+        $derivedParts = @($derivedPublicKey -split ' ')
+        $existingParts = @($existingPublicKey -split '\s+')
+        $publicMatches = $derivedParts.Count -ge 2 -and $existingParts.Count -ge 2 -and
+            $derivedParts[0] -ceq $existingParts[0] -and
+            $derivedParts[1] -ceq $existingParts[1]
+        if (-not $publicMatches) {
+            Write-SshPublicKeyFile -Path $publicKeyPath -PublicKey $derivedPublicKey
+            $publicKeyUpdated = $true
+        }
     }
-    $derivedParts = @($derivedPublicKey -split ' ')
-    $existingParts = @($existingPublicKey -split '\s+')
-    $publicMatches = $derivedParts.Count -ge 2 -and $existingParts.Count -ge 2 -and
-        $derivedParts[0] -ceq $existingParts[0] -and
-        $derivedParts[1] -ceq $existingParts[1]
-    if (-not $publicMatches) {
-        Write-SshPublicKeyFile -Path $publicKeyPath -PublicKey $derivedPublicKey
-        $publicKeyUpdated = $true
+    finally {
+        Exit-KeyMutationLock $keyLock
     }
 
     return [pscustomobject]@{
@@ -229,6 +220,27 @@ function Get-SshReadiness {
     }
 }
 
+function Assert-NoReparsePointAncestors {
+    param([string]$ResolvedPath)
+
+    $cursor = $ResolvedPath
+    while (-not [string]::IsNullOrWhiteSpace($cursor)) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
+                    "Bootstrap SSH identity must not be a symbolic link or reside under a reparse point: $ResolvedPath" `
+                    @{ path = $ResolvedPath })
+            }
+        }
+        $parent = Split-Path -Parent $cursor
+        if ([string]::IsNullOrWhiteSpace($parent) -or [string]::Equals($parent, $cursor, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $cursor = $parent
+    }
+}
+
 function Assert-BootstrapIdentityPath {
     param(
         [string]$BootstrapIdentityFile,
@@ -242,13 +254,20 @@ function Assert-BootstrapIdentityPath {
     }
 
     $trimmed = $BootstrapIdentityFile.Trim()
-    if ($trimmed.StartsWith('\\') -or $trimmed.StartsWith('//')) {
+    $expanded = [Environment]::ExpandEnvironmentVariables($trimmed)
+    if ($trimmed.StartsWith('\\') -or $trimmed.StartsWith('//') -or
+        $expanded.StartsWith('\\') -or $expanded.StartsWith('//')) {
         throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
             'Network or device paths are not allowed for -BootstrapIdentityFile.' `
             @{ path = $trimmed })
     }
 
-    $resolved = Resolve-IdentityPath $trimmed
+    try {
+        $resolved = Assert-SafeLocalFilePath -Path $trimmed -Label 'Bootstrap SSH identity'
+    }
+    catch {
+        throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' $_.Exception.Message @{ path = $trimmed })
+    }
     if ($resolved -notmatch '^[A-Za-z]:\\' -or $resolved.IndexOf(':', 2) -ge 0) {
         throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
             "The bootstrap SSH identity must be a standard local file path: $resolved" `
@@ -260,15 +279,8 @@ function Assert-BootstrapIdentityPath {
             @{ path = $resolved })
     }
 
+    Assert-NoReparsePointAncestors -ResolvedPath $resolved
     $item = Get-Item -LiteralPath $resolved -Force
-    $parentPath = Split-Path -Parent $resolved
-    $parentItem = if (-not [string]::IsNullOrWhiteSpace($parentPath)) { Get-Item -LiteralPath $parentPath -Force } else { $null }
-    if ((($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
-        ($null -ne $parentItem -and (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0))) {
-        throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
-            "Bootstrap SSH identity must not be a symbolic link or reside in a reparse point: $resolved" `
-            @{ path = $resolved })
-    }
     if ($item.Length -le 0 -or $item.Length -gt 65536) {
         throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
             "Bootstrap SSH identity file size is invalid: $resolved" `
@@ -297,11 +309,13 @@ function Assert-BootstrapIdentityPath {
             @{ path = $resolved })
     }
 
-    $managedKeyRoot = (Get-CanonicalIdentityPath (Join-Path (Split-Path -Parent (Get-DefaultConfigPath)) 'keys')).TrimEnd('\') + '\'
-    if ($canonicalBootstrap.StartsWith($managedKeyRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
-            'Bootstrap SSH identity must not reference a managed target key.' `
-            @{ path = $resolved })
+    foreach ($keyDir in @(Get-ManagedKeyDirectories)) {
+        $managedKeyRoot = (Get-CanonicalIdentityPath $keyDir).TrimEnd('\') + '\'
+        if ($canonicalBootstrap.StartsWith($managedKeyRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw (New-ManagerActionException 'BOOTSTRAP_IDENTITY_INVALID' `
+                'Bootstrap SSH identity must not reference a managed target key.' `
+                @{ path = $resolved })
+        }
     }
 
     return $resolved
@@ -319,6 +333,7 @@ function Invoke-SshNonInteractiveBootstrap {
     if ($null -eq $sshCommand) {
         throw 'ssh.exe was not found. Install the Windows OpenSSH Client feature.'
     }
+    $sshPath = Resolve-SystemExecutable -SystemRelativePath 'OpenSSH\ssh.exe' -FallbackCommandName 'ssh.exe'
     $argumentList = @(
         '-F', 'none',
         '-p', [string]$Target.sshPort,
@@ -339,7 +354,7 @@ function Invoke-SshNonInteractiveBootstrap {
 
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $sshCommand.Source
+    $startInfo.FileName = $sshPath
     $startInfo.Arguments = ($argumentList | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -376,7 +391,7 @@ function Invoke-SshNonInteractiveBootstrap {
                     "The SSH host key for $(Get-SshDestination $Target) is not trusted in known_hosts. Verify the host fingerprint first or use interactive SSH setup once." `
                     @{ destination = (Get-SshDestination $Target) })
             }
-            if ($detail -match 'Permission denied|publickey|passphrase') {
+            if ($detail -match 'Permission denied \(|publickey|passphrase') {
                 throw (New-ManagerActionException 'BOOTSTRAP_AUTH_FAILED' `
                     "The existing SSH key '$BootstrapIdentityPath' could not authenticate to $(Get-SshDestination $Target). Ensure it is authorized on the server and loaded in ssh-agent if passphrase-protected." `
                     @{ destination = (Get-SshDestination $Target); bootstrapIdentityFile = $BootstrapIdentityPath })
@@ -414,7 +429,7 @@ function Get-SshPublicKeyForCleanup {
     if (Test-Path -LiteralPath $publicKeyPath -PathType Leaf) {
         try {
             return ConvertTo-NormalizedSshPublicKey `
-                -PublicKey (Get-Content -Raw -LiteralPath $publicKeyPath) `
+                -PublicKey ([string](Get-Content -Raw -LiteralPath $publicKeyPath)) `
                 -IdentityPath $identityPath
         }
         catch {
@@ -427,24 +442,45 @@ function Get-SshPublicKeyForCleanup {
     throw "SSH identity and public-key files are both missing: $identityPath"
 }
 
-function Remove-ManagedSshIdentity {
+function Assert-ManagedIdentityDeletable {
     param($Target)
 
     if (-not [bool]$Target.identityManaged) {
         throw "Refusing to delete externally selected SSH identity '$($Target.identityFile)'."
     }
-    $expectedPath = Get-ManagedIdentityPath $Target.id
     $actualPath = Get-CanonicalIdentityPath $Target.identityFile
-    if ($actualPath -ne (Get-CanonicalIdentityPath $expectedPath)) {
+    $matchedManagedRoot = $false
+    foreach ($keyDir in @(Get-ManagedKeyDirectories)) {
+        $expectedPath = Get-CanonicalIdentityPath (Join-Path $keyDir "$($Target.id).ed25519")
+        if ([string]::Equals($actualPath, $expectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+            $matchedManagedRoot = $true
+            break
+        }
+    }
+    if (-not $matchedManagedRoot) {
         throw "Refusing to delete SSH identity outside the managed target key directory: $($Target.identityFile)"
     }
-    foreach ($path in @((Resolve-IdentityPath $Target.identityFile), (Resolve-IdentityPath "$($Target.identityFile).pub"))) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            Remove-Item -LiteralPath $path -Force
+}
+
+function Remove-ManagedSshIdentity {
+    param($Target)
+
+    Assert-ManagedIdentityDeletable $Target
+    $resolvedPrivate = Resolve-IdentityPath $Target.identityFile
+    $resolvedPublic = Resolve-IdentityPath "$($Target.identityFile).pub"
+    $keyLock = Enter-KeyMutationLock -IdentityPath $resolvedPrivate
+    try {
+        foreach ($path in @($resolvedPrivate, $resolvedPublic)) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                Remove-Item -LiteralPath $path -Force
+            }
+            elseif (Test-Path -LiteralPath $path) {
+                throw "SSH identity path is not a regular file: $path"
+            }
         }
-        elseif (Test-Path -LiteralPath $path) {
-            throw "SSH identity path is not a regular file: $path"
-        }
+    }
+    finally {
+        Exit-KeyMutationLock $keyLock
     }
 }
 
@@ -498,7 +534,9 @@ function Install-PublicKey {
                 "SSH key authentication is not ready for $($Target.name). Run bootstrap-key interactively or pass -BootstrapIdentityFile with an authorized existing key." `
                 @{ name = [string]$Target.name; targetId = $targetId; identityFile = [string]$identity.IdentityPath })
         }
+        $sshPath = Resolve-SystemExecutable -SystemRelativePath 'OpenSSH\ssh.exe' -FallbackCommandName 'ssh.exe'
         $arguments = @(
+            '-F', 'none',
             '-p', [string]$Target.sshPort,
             '-i', $identity.IdentityPath,
             '-o', 'BatchMode=no',
@@ -512,7 +550,7 @@ function Install-PublicKey {
         Write-Host 'If SSH asks to trust this host for the first time (yes/no/[fingerprint]), type yes and press Enter first.' -ForegroundColor Cyan
         Write-Host 'Wait for the password prompt before typing or pasting the Linux password (characters stay hidden; use right-click or Shift+Insert if Ctrl+V does not paste).' -ForegroundColor Yellow
         Write-Host 'The password is used only by SSH and is not stored.' -ForegroundColor Yellow
-        Invoke-NativeChecked -FilePath 'ssh.exe' -ArgumentList $arguments -Description 'Install SSH public key'
+        Invoke-NativeChecked -FilePath $sshPath -ArgumentList $arguments -Description 'Install SSH public key' -Interactive
     }
 
     if (-not (Test-RemoteConnection $Target -ShowDiagnostics:(-not $isJsonMode))) {

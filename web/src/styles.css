@@ -159,7 +159,7 @@ h3 { color: var(--ink); font-size: 15px; }
 .insight-icon.good { color: #1aa58d; background: var(--mint-soft); }
 .insight-icon.warning { color: #d0932b; background: var(--amber-soft); }
 .insight-card p { max-width: 350px; margin: 18px 0 21px; color: var(--muted); font-size: 12px; line-height: 1.65; }
-.insight-link { display: inline-flex; align-items: center; gap: 7px; color: #5968d9; font-size: 11px; font-weight: 700; cursor: pointer; }
+.insight-link { display: inline-flex; align-items: center; gap: 7px; padding: 0; color: #5968d9; background: transparent; font-size: 11px; font-weight: 700; cursor: pointer; }
 
 .targets-section { margin-bottom: 18px; }
 .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 14px; }

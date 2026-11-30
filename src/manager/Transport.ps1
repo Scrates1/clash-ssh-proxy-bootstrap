@@ -2,14 +2,7 @@
 
 function Resolve-IdentityPath {
     param([string]$Path)
-    $expanded = [Environment]::ExpandEnvironmentVariables($Path)
-    if ($expanded -eq '~') {
-        $expanded = [Environment]::GetFolderPath('UserProfile')
-    }
-    elseif ($expanded.StartsWith('~/') -or $expanded.StartsWith('~\')) {
-        $expanded = Join-Path ([Environment]::GetFolderPath('UserProfile')) $expanded.Substring(2)
-    }
-    return [System.IO.Path]::GetFullPath($expanded)
+    return Assert-SafeLocalFilePath -Path $Path -Label 'SSH identity path'
 }
 
 function Get-SshDestination {
@@ -31,6 +24,7 @@ function Get-SshArguments {
     param($Target)
     $identity = Resolve-IdentityPath $Target.identityFile
     return @(
+        '-F', 'none',
         '-p', [string]$Target.sshPort,
         '-i', $identity,
         '-o', 'BatchMode=yes',
@@ -44,6 +38,7 @@ function Get-ScpArguments {
     param($Target)
     $identity = Resolve-IdentityPath $Target.identityFile
     return @(
+        '-F', 'none',
         '-P', [string]$Target.sshPort,
         '-i', $identity,
         '-o', 'BatchMode=yes',
@@ -73,17 +68,67 @@ function Invoke-NativeChecked {
     param(
         [string]$FilePath,
         [string[]]$ArgumentList,
-        [string]$Description
+        [string]$Description,
+        [switch]$Interactive
     )
+
     $jsonVar = Get-Variable -Name JsonOutput -Scope Script -ErrorAction SilentlyContinue
-    if ($null -ne $jsonVar -and [bool]$jsonVar.Value) {
-        & $FilePath @ArgumentList | Out-Null
+    $isJsonMode = ($null -ne $jsonVar -and [bool]$jsonVar.Value)
+    $hadLastExitCode = Test-Path Variable:\LASTEXITCODE
+    $previousLastExitCode = if ($hadLastExitCode) { $global:LASTEXITCODE } else { 0 }
+    $previousErrorActionPreference = $ErrorActionPreference
+    $exitCode = 0
+    $stderrMessages = New-Object 'System.Collections.Generic.List[string]'
+
+    try {
+        # Windows PowerShell 5.1 converts redirected native stderr lines (such as
+        # sshd login banners or post-quantum KEX warnings) into ErrorRecords that
+        # throw NativeCommandError under Stop even when exit code is 0.
+        $ErrorActionPreference = 'Continue'
+        if ($Interactive) {
+            & $FilePath @ArgumentList
+        }
+        elseif ($isJsonMode) {
+            foreach ($record in @(& $FilePath @ArgumentList 2>&1)) {
+                if ($record -is [System.Management.Automation.ErrorRecord]) {
+                    $line = [string]$record.Exception.Message
+                    if (-not [string]::IsNullOrWhiteSpace($line)) {
+                        [void]$stderrMessages.Add($line.Trim())
+                    }
+                }
+            }
+        }
+        else {
+            foreach ($record in @(& $FilePath @ArgumentList 2>&1)) {
+                if ($record -is [System.Management.Automation.ErrorRecord]) {
+                    $line = [string]$record.Exception.Message
+                    if (-not [string]::IsNullOrWhiteSpace($line)) {
+                        [void]$stderrMessages.Add($line.Trim())
+                    }
+                }
+                else {
+                    Write-Output $record
+                }
+            }
+        }
+        $exitCode = if (Test-Path Variable:\LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
     }
-    else {
-        & $FilePath @ArgumentList
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+        if ($hadLastExitCode) {
+            $global:LASTEXITCODE = $previousLastExitCode
+        }
+        else {
+            $global:LASTEXITCODE = 0
+        }
     }
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Description failed with exit code $LASTEXITCODE"
+
+    if ($exitCode -ne 0) {
+        $detail = ($stderrMessages -join ' ').Trim()
+        if (-not [string]::IsNullOrWhiteSpace($detail)) {
+            throw "$Description failed with exit code ${exitCode}: $detail"
+        }
+        throw "$Description failed with exit code $exitCode"
     }
 }
 
@@ -93,8 +138,9 @@ function Invoke-RemoteCommand {
         [string]$RemoteCommand,
         [string]$Description = 'Remote command'
     )
+    $sshPath = Resolve-SystemExecutable -SystemRelativePath 'OpenSSH\ssh.exe' -FallbackCommandName 'ssh.exe'
     $arguments = @(Get-SshArguments $Target) + @((Get-SshDestination $Target), (ConvertTo-RemoteScriptCommand $RemoteCommand))
-    Invoke-NativeChecked -FilePath 'ssh.exe' -ArgumentList $arguments -Description $Description
+    Invoke-NativeChecked -FilePath $sshPath -ArgumentList $arguments -Description $Description
 }
 
 function Invoke-RemoteProbe {
@@ -104,20 +150,16 @@ function Invoke-RemoteProbe {
         [switch]$ShowDiagnostics,
         [switch]$IgnoreUserSshConfig
     )
-    $baseArgs = @(Get-SshArguments $Target)
-    if ($IgnoreUserSshConfig) {
-        $baseArgs = @('-F', 'none') + $baseArgs
-    }
-    $arguments = $baseArgs + @((Get-SshDestination $Target), (ConvertTo-RemoteScriptCommand $RemoteCommand))
+    $arguments = @(Get-SshArguments $Target) + @((Get-SshDestination $Target), (ConvertTo-RemoteScriptCommand $RemoteCommand))
     $sshCommand = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if ($null -eq $sshCommand) {
         return 255
     }
     $exitCode = 255
+    $hadLastExitCode = Test-Path Variable:\LASTEXITCODE
+    $previousLastExitCode = if ($hadLastExitCode) { $global:LASTEXITCODE } else { 0 }
     $previousErrorActionPreference = $ErrorActionPreference
     try {
-        # Windows PowerShell 5.1 turns native stderr into ErrorRecord objects.
-        # Keep routine probes quiet, but show SSH errors during interactive setup.
         $ErrorActionPreference = 'Continue'
         if ($ShowDiagnostics) {
             & $sshCommand.Source @arguments 1> $null
@@ -125,10 +167,16 @@ function Invoke-RemoteProbe {
         else {
             & $sshCommand.Source @arguments 1> $null 2> $null
         }
-        $exitCode = $LASTEXITCODE
+        $exitCode = if (Test-Path Variable:\LASTEXITCODE) { [int]$LASTEXITCODE } else { 255 }
     }
     finally {
         $ErrorActionPreference = $previousErrorActionPreference
+        if ($hadLastExitCode) {
+            $global:LASTEXITCODE = $previousLastExitCode
+        }
+        else {
+            $global:LASTEXITCODE = 0
+        }
     }
     return [int]$exitCode
 }
@@ -155,20 +203,7 @@ function Test-LocalTcpPort {
         [ValidateRange(50, 5000)]
         [int]$TimeoutMilliseconds = 3000
     )
-    $client = New-Object System.Net.Sockets.TcpClient
-    try {
-        $connectTask = $client.ConnectAsync($HostName, $Port)
-        if (-not $connectTask.Wait($TimeoutMilliseconds)) {
-            return $false
-        }
-        return $client.Connected
-    }
-    catch {
-        return $false
-    }
-    finally {
-        $client.Dispose()
-    }
+    return Test-LocalTcpEndpoint -HostName $HostName -Port $Port -TimeoutMilliseconds $TimeoutMilliseconds
 }
 
 function ConvertTo-ShellLiteral {

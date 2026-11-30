@@ -21,12 +21,21 @@ export PROFILE_SETTING=kept
 EOF
 
 HOME="$test_home" USER=tester bash "$repo_dir/linux/install-linux.sh" \
+  --remote-proxy-port 19000
+
+HOME="$test_home" USER=tester bash "$repo_dir/linux/install-linux.sh" \
   --remote-proxy-port 19000 \
-  --no-proxy-extra intranet.example.com
+  --no-proxy-extra '[fd00::1],intranet.example.com'
 
 HOME="$test_home" USER=tester bash "$repo_dir/linux/install-linux.sh" \
   --remote-proxy-port 19000 \
   --no-proxy-extra intranet.example.com
+
+if HOME="$test_home" USER=tester bash "$repo_dir/linux/install-linux.sh" \
+  --no-proxy-extra 'bad;entry' 2>/dev/null; then
+  echo 'Unsafe NO_PROXY characters should be rejected' >&2
+  exit 1
+fi
 
 [[ "$(grep -c '^# >>> clash-ssh-proxy >>>$' "$test_home/.bashrc")" -eq 1 ]]
 [[ "$(grep -c '^# >>> clash-ssh-proxy >>>$' "$test_home/.profile")" -eq 1 ]]
@@ -35,11 +44,14 @@ grep -q '^export PROFILE_SETTING=kept$' "$test_home/.profile"
 [[ -L "$test_home/.bashrc" ]]
 grep -q "CLASH_SSH_PROXY='http://127.0.0.1:19000'" \
   "$test_home/.config/clash-ssh-proxy/config.sh"
+grep -q '\[::1\]' "$test_home/.config/clash-ssh-proxy/config.sh"
 grep -q 'intranet.example.com' "$test_home/.config/clash-ssh-proxy/config.sh"
 
+# shellcheck disable=SC2016
 HOME="$test_home" bash -c '
   . "$HOME/.config/clash-ssh-proxy/shell-init.sh"
   [[ "$http_proxy" == "http://127.0.0.1:19000" ]]
+  [[ "$NO_PROXY" == *"[::1]"* ]]
   [[ "$NODE_USE_ENV_PROXY" == "1" ]]
   proxy_off
   [[ -z "${http_proxy+x}" ]]
@@ -51,7 +63,26 @@ curl_log="$test_home/curl.log"
 mkdir -p "$fake_bin"
 cat > "$fake_bin/ss" <<'EOF'
 #!/usr/bin/env bash
-printf 'LISTEN 0 128 127.0.0.1:19000 0.0.0.0:*\n'
+case "${FAKE_SS_MODE:-normal}" in
+  closed)
+    printf 'LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\n'
+    ;;
+  large)
+    printf 'LISTEN 0 128 127.0.0.1:19000 0.0.0.0:*\n'
+    for (( i=1; i<=3000; i++ )); do
+      printf 'LISTEN 0 128 127.0.0.1:%d 0.0.0.0:*\n' "$((20000 + (i % 1000)))"
+    done
+    ;;
+  gateway)
+    printf 'LISTEN 0 128 0.0.0.0:19000 0.0.0.0:*\n'
+    ;;
+  restricted)
+    exit 1
+    ;;
+  *)
+    printf 'LISTEN 0 128 127.0.0.1:19000 0.0.0.0:*\n'
+    ;;
+esac
 EOF
 cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -74,6 +105,24 @@ grep -q 'www.gstatic.com/generate_204' "$curl_log"
 grep -q 'cp.cloudflare.com/generate_204' "$curl_log"
 ! grep -q 'www.google.com/generate_204' "$curl_log"
 
+# Verify large ss output (>64KiB) does not trigger SIGPIPE under pipefail
+HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" FAKE_SS_MODE=large \
+  bash "$test_home/.config/clash-ssh-proxy/check-linux.sh" --quiet
+
+# Verify restricted ss falls back to curl probe cleanly
+HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" FAKE_SS_MODE=restricted \
+  bash "$test_home/.config/clash-ssh-proxy/check-linux.sh" --quiet
+
+# Verify closed tunnel port prints clear diagnostic when not --quiet
+closed_err="$(HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" FAKE_SS_MODE=closed \
+  bash "$test_home/.config/clash-ssh-proxy/check-linux.sh" 2>&1 || true)"
+grep -q 'not listening on 127.0.0.1:19000' <<< "$closed_err"
+
+# Verify GatewayPorts wildcard listener emits warning
+gateway_out="$(HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" FAKE_SS_MODE=gateway \
+  bash "$test_home/.config/clash-ssh-proxy/check-linux.sh" 2>&1)"
+grep -q 'GatewayPorts' <<< "$gateway_out"
+
 if HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" \
   FAKE_CURL_MODE=all-fail \
   bash "$test_home/.config/clash-ssh-proxy/check-linux.sh" --quiet; then
@@ -84,8 +133,17 @@ grep -q 'www.gstatic.com/generate_204' "$curl_log"
 grep -q 'cp.cloudflare.com/generate_204' "$curl_log"
 grep -q 'www.google.com/generate_204' "$curl_log"
 
-HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" \
-  bash -c '. "$HOME/.config/clash-ssh-proxy/shell-init.sh"; proxy_status'
+# shellcheck disable=SC2016
+active_status="$(HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" \
+  bash -c '. "$HOME/.config/clash-ssh-proxy/shell-init.sh"; proxy_status')"
+grep -q 'Clash SSH proxy OK:' <<< "$active_status"
+! grep -q 'currently disabled in your shell' <<< "$active_status"
+
+# shellcheck disable=SC2016
+disabled_status="$(HOME="$test_home" PATH="$fake_bin:$PATH" CURL_LOG="$curl_log" \
+  bash -c '. "$HOME/.config/clash-ssh-proxy/shell-init.sh"; proxy_off; proxy_status')"
+grep -q 'Clash SSH proxy OK:' <<< "$disabled_status"
+grep -q 'currently disabled in your shell' <<< "$disabled_status"
 
 cat > "$test_home/dotfiles/untouched-profile" <<'EOF'
 export UNTOUCHED_SETTING=kept

@@ -4,7 +4,7 @@ set -euo pipefail
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_dir"
 
-sensitive_path_pattern='(^|/)(auth\.json|config\.json|credentials\.json|secrets\.json|authorized_keys|known_hosts(\.old)?|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|[^/]+\.(pem|key|ppk|p12|pfx))$'
+sensitive_path_pattern='(^|/)(auth\.json|config\.json|credentials\.json|secrets\.json|authorized_keys|known_hosts(\.old)?|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|[^/]+\.(pem|key|ppk|p12|pfx|ed25519)|[^/]+\.ed25519\.pub)$'
 tracked_files="$(git ls-files)"
 if grep -Eq "$sensitive_path_pattern" <<< "$tracked_files"; then
     echo 'Tracked sensitive file path detected:' >&2
@@ -12,7 +12,15 @@ if grep -Eq "$sensitive_path_pattern" <<< "$tracked_files"; then
     exit 1
 fi
 
-secret_pattern='BEGIN (OPENSSH|RSA|DSA|EC) PRIVATE KEY|sk-(proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|password[[:space:]]*[:=][[:space:]]*["'"'][^"'"']+["'"']'
+secret_pattern='BEGIN ((OPENSSH|RSA|DSA|EC|ENCRYPTED) )?PRIVATE KEY|sk-(proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|password[[:space:]]*[:=][[:space:]]*["'"'][^"'"']+["'"']'
+for key_label in 'OPENSSH ' 'RSA ' 'DSA ' 'EC ' 'ENCRYPTED ' ''; do
+    probe_header="-----BEG""IN ${key_label}PRIVATE KEY-----"
+    if ! grep -Eq "$secret_pattern" <<< "$probe_header"; then
+        echo "Privacy regex self-check failed to match header variant: ${key_label}PRIVATE KEY" >&2
+        exit 1
+    fi
+done
+
 if matches="$(git grep -nEI "$secret_pattern" -- . ':(exclude)tests/test-privacy.sh' || true)" &&
     [[ -n "$matches" ]]; then
     printf '%s\n' "$matches"

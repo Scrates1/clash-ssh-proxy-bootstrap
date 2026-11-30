@@ -186,11 +186,14 @@ Infrequent maintenance operations are grouped here:
 - **Refresh local status** reads only the Windows configuration, Clash port, and
   scheduled-task state. It does not connect to Linux and is fast.
 - **Remove target** first shows a confirmation dialog. After confirmation, the
-  Windows scheduled task, Linux proxy shell integration, and matching
+  Windows scheduled task, Linux proxy shell integration, and matching managed
   `authorized_keys` public key are removed. For a manager-generated dedicated
   key, the dialog is checked by default to remove the local private key and
-  `.pub` file as well. A manually specified external key is never removed
-  automatically. The Linux account itself is not deleted. If remote cleanup
+  `.pub` file as well (when **Skip remote Linux cleanup** is checked for an
+  offline or decommissioned server, key deletion unchecks itself by default so
+  keys are preserved unless you explicitly opt in to delete the local dedicated
+  key). A manually specified external key is never removed from disk or remote
+  `authorized_keys`. The Linux account itself is not deleted. If remote cleanup
   fails, the target configuration is retained so the operation can be retried.
 
 ### Health check

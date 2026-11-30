@@ -1,26 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchState, hasActiveManagerRequest, notifyWindowClosed, sendHeartbeat } from './api'
 import { demoState, emptyState, normalizeState } from './manager-state'
-import { formatManagerError } from './manager-errors'
+import type { UiError } from './manager-errors'
 import type { ManagerState } from './types'
 
-type Translate = (key: string) => string
-type BridgeStatus = 'checking' | 'connected' | 'offline'
+export type BridgeStatus = 'checking' | 'connected' | 'offline'
 
-export function useManagerSession(demoPreview: boolean, t: Translate) {
+export function useManagerSession(demoPreview: boolean) {
   const [manager, setManager] = useState<ManagerState>(() => demoPreview ? demoState : emptyState)
   const [selectedId, setSelectedId] = useState(() => demoPreview ? 'tgt-demo-tokyo' : '')
   const [loading, setLoading] = useState(!demoPreview)
-  const [error, setError] = useState('')
+  const [bridgeError, setBridgeError] = useState<UiError | null>(null)
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>(demoPreview ? 'connected' : 'checking')
   const loadRequestRef = useRef(0)
   const disconnectedRef = useRef(false)
+  const refreshRequestedRef = useRef(false)
 
   const load = useCallback(async () => {
     if (demoPreview) return
+    refreshRequestedRef.current = false
     const requestId = ++loadRequestRef.current
     setLoading(true)
-    setError('')
+    setBridgeError(null)
     try {
       const next = normalizeState(await fetchState())
       if (requestId !== loadRequestRef.current) return
@@ -35,11 +36,11 @@ export function useManagerSession(demoPreview: boolean, t: Translate) {
       if (requestId !== loadRequestRef.current) return
       setBridgeStatus('offline')
       disconnectedRef.current = true
-      setError(formatManagerError(cause, t('Unable to reach the manager bridge.'), t))
+      setBridgeError({ cause, fallbackKey: 'Unable to reach the manager bridge.' })
     } finally {
       if (requestId === loadRequestRef.current) setLoading(false)
     }
-  }, [demoPreview, t])
+  }, [demoPreview])
 
   useEffect(() => {
     if (demoPreview) return
@@ -51,18 +52,17 @@ export function useManagerSession(demoPreview: boolean, t: Translate) {
     if (demoPreview) return
     let disposed = false
     let inFlight = false
-    let refreshRequested = false
     const heartbeat = async (refresh = false) => {
-      refreshRequested ||= refresh
+      refreshRequestedRef.current ||= refresh
       if (inFlight || disposed) return
-      if (!disconnectedRef.current && hasActiveManagerRequest()) return
+      if (hasActiveManagerRequest()) return
       inFlight = true
       try {
         await sendHeartbeat()
         if (disposed) return
         setBridgeStatus('connected')
-        if (refreshRequested || disconnectedRef.current) {
-          refreshRequested = false
+        if (refreshRequestedRef.current || disconnectedRef.current) {
+          refreshRequestedRef.current = false
           disconnectedRef.current = false
           void load()
         }
@@ -70,7 +70,7 @@ export function useManagerSession(demoPreview: boolean, t: Translate) {
         if (disposed) return
         disconnectedRef.current = true
         setBridgeStatus('offline')
-        setError(formatManagerError(cause, t('Unable to reach the manager bridge.'), t))
+        setBridgeError({ cause, fallbackKey: 'Unable to reach the manager bridge.' })
       } finally {
         inFlight = false
       }
@@ -92,7 +92,13 @@ export function useManagerSession(demoPreview: boolean, t: Translate) {
       window.removeEventListener('online', reconnect)
       window.removeEventListener('pagehide', handlePageHide)
     }
-  }, [demoPreview, load, t])
+  }, [demoPreview, load])
+
+  const markBridgeConnected = useCallback(() => {
+    disconnectedRef.current = false
+    setBridgeStatus('connected')
+    setBridgeError(null)
+  }, [])
 
   return {
     manager,
@@ -100,9 +106,10 @@ export function useManagerSession(demoPreview: boolean, t: Translate) {
     selectedId,
     setSelectedId,
     loading,
-    error,
-    setError,
+    bridgeError,
+    setBridgeError,
     bridgeStatus,
+    markBridgeConnected,
     load,
   }
 }

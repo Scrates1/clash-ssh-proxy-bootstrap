@@ -54,9 +54,10 @@ clash-ssh-proxy-bootstrap/
 │   │   ├── Remote.ps1             # Linux 脚本分阶段上传安装、端口占用探测与代理健康检查
 │   │   └── Operations.ps1         # 目标安装/回滚、启停、顺序恢复（reconcile）与状态汇总
 │   └── ui/
-│       ├── Bootstrap.ps1          # 管理员状态检查、单实例互斥锁、系统托盘与交互进程跟踪
-│       ├── Http.ps1               # 静态资源路径防护、Origin/大小校验、安全响应头与冒烟自检
-│       └── UpdateCheck.ps1        # GitHub Releases 12 小时本地缓存更新检测与 Clash 代理回退
+│       ├── Bootstrap.ps1          # 提权前唤醒、Medium-IL 降权开浏览器、系统托盘与交互进程跟踪
+│       ├── Bridge.ps1             # 非阻塞异步 CLI 子进程调度、状态请求合并与串行变更队列
+│       ├── Http.ps1               # 静态资源路径防护、Origin/UTF-8 请求体校验、安全响应头与冒烟自检
+│       └── UpdateCheck.ps1        # GitHub Releases 12 小时缓存更新检测、失败退避与 Clash 代理回退
 ├── linux/
 │   ├── install-linux.sh           # Linux 账号侧校验、首次备份、运行时安装与启动文件原子更新
 │   ├── uninstall-linux.sh         # 启动文件受管块移除与配置目录归档或彻底清理（--purge）
@@ -97,8 +98,9 @@ clash-ssh-proxy-bootstrap/
   - 已有目标的 `host` 与 `user` 禁止原地修改（`Assert-TargetConnectionUnchanged` 在 CLI 目标构造和 `Install-Target` 入口均会在产生任何副作用前抛出 `TARGET_CONNECTION_CHANGE_NOT_SUPPORTED`）；更换服务器或账号必须先删除旧目标以清理安装，再重新添加。此处 `host` 比较忽略大小写，而 Linux `user` 比较严格区分大小写（`Ordinal`）。
   - 同一主机跨账号的 `remoteProxyPort` 同样互斥（`REMOTE_PROXY_PORT_ASSIGNED`）：Linux 上的 `127.0.0.1:<port>` 属于整机回环命名空间，同一台主机上的不同账号（含已禁用目标）不得共用同一个远端代理监听端口。
 - **配置字段变更语义**：表单或 CLI 显式传入空的 `NoProxyExtra` 表示清空额外绕过列表，未传该参数则保留原值。当已存在其他目标时，单目标 `add`/`adopt`/`update` 禁止顺带修改全局共享的 `LocalProxyHost` 或 `LocalProxyPort`，必须先通过 `update-all` 统一迁移。
-- **跨进程写锁与 `reconcile` 分段锁**：
-  - `add`、`adopt`、`prepare-ssh`、`bootstrap-key`、`enable`、`disable`、`update`、`update-all`、`install-all` 与 `remove` 在 `proxy-manager.ps1` 入口持有基于规范化配置路径 SHA-256 命名的 `Local\ClashSshProxy.Config.<hash>` 互斥锁，并通过 `.tmp.$PID` 临时文件原子替换落盘（无 BOM UTF-8）。
+- **跨进程写锁、密钥细粒度锁与 `reconcile` 分段锁**：
+  - `add`、`adopt`、`enable`、`disable`、`update`、`update-all`、`install-all` 与 `remove` 在 `proxy-manager.ps1` 入口持有基于规范化配置路径 SHA-256 命名的 `Local\ClashSshProxy.Config.<hash>` 互斥锁，并通过 `[IO.File]::Replace` 原子替换落盘（无 BOM UTF-8）。
+  - `prepare-ssh` 与 `bootstrap-key` 不写 `config.json`，仅按规范化密钥路径持有细粒度 `Local\ClashSshProxy.Key.<hash>` 锁，确保交互式密码输入窗口绝不阻塞状态查询或其他目标操作。
   - `reconcile` 不在入口长时间持锁：它先无锁轮询等待本机 Clash 端口就绪，随后按目标逐个获取短锁、重读最新配置并恢复停止的已启用任务，避免开机等待期间阻塞用户的其他管理操作。
 
 ## 安全与会话生命周期边界
@@ -125,14 +127,12 @@ clash-ssh-proxy-bootstrap/
 2. **计划任务归属保护**：`Tunnel.ps1` 通过任务描述标记与启动器路径识别任务归属，绝不使用 `-Force` 覆盖无关计划任务；目标改名或更换 `taskName` 时先停止并注销旧任务，再注册新任务。
 3. **精确隧道进程匹配**：`TunnelProcess.ps1` 解析 `Win32_Process` 中 `ssh.exe` 的完整命令行参数数组，逐项比对可执行文件、`-N -T`、私钥路径、SSH 端口、精确 `-R 127.0.0.1:...` 映射、保活/批处理选项与 `user@host`，绝不按主机名或端口子串误杀用户的其他 SSH 会话。
 4. **安装与批量更新回滚**：
-   - 计划任务注册、启动、端到端代理验证或配置落盘任一步失败时，本轮新建或替换的任务与 `.vbs` 启动器都会立即停止并移除。
-   - 首次 `add` 失败还会回滚刚部署的远端 Linux Shell 集成；`update` 失败则保留远端已有运行时文件以便重试，但不会残留活动的新隧道。
-   - 配置仅在全部验证通过后落盘；`update-all` / `install-all` 任一目标失败时，本轮先前已完成更新的目标也会统一回滚关闭，避免磁盘配置与运行中任务长期分裂。
+   - 首次 `add` 失败会停止并移除新建任务、`.vbs` 启动器，并回滚刚部署的远端 Linux Shell 集成。
+   - `update` 失败会恢复旧版远端配置参数与旧计划任务（单层非递归补偿）；`update-all` / `install-all` 任一目标失败时，本轮先前已完成更新的目标会按逆序恢复旧状态，避免磁盘配置与运行中任务长期分裂。
 5. **删除目标（`remove`）清理顺序**：
-   - 默认**先**连接远端执行 `uninstall-linux.sh --purge` 并从常规文件 `~/.ssh/authorized_keys` 中按精确 `key_type + key_data` 原子移除对应公钥（远端主机已销毁时可显式指定 `-SkipRemoteUninstall` 跳过）；
-   - **再**停止并注销本机 Windows 计划任务、清理 `%ProgramData%\ClashSshProxy\tasks` 下的启动器；
-   - **随后**若用户勾选 `-DeleteIdentityFile`，仅在确认密钥归属为当前目标托管路径时删除本机私钥与 `.pub` 文件（外部自定义私钥永不删除，且跳过远端卸载时禁止同时删除本机私钥，以免丢失清理远端所需的公钥线索）；
-   - **最后**更新并保存 `config.json`。
+   - **先**停止本机计划任务；未跳过远端卸载时先持久化 `enabled = false` 防止启动恢复误拉起，再连接远端执行 `uninstall-linux.sh --purge`，且仅在 `identityManaged = true` 时从 `~/.ssh/authorized_keys` 中按精确 `key_type + key_data` 移除托管公钥（外部非托管公钥永不修改）；
+   - **再**注销本机 Windows 计划任务、清理 `%ProgramData%\ClashSshProxy\tasks` 下的启动器并保存 `config.json`；
+   - **最后**若用户勾选 `-DeleteIdentityFile`，在确认密钥归属为托管路径后于密钥锁保护下删除本机私钥与 `.pub` 文件（远端主机已退订销毁并显式指定 `-SkipRemoteUninstall` 时，也支持按需一并删除本机托管私钥；外部自定义私钥永不删除）。
 6. **Linux 启动文件原子更新**：`linux/install-linux.sh` 与 `uninstall-linux.sh` 在修改前先统一校验 `.bashrc` 与登录启动文件（`.bash_profile` / `.bash_login` / `.profile`）。合法符号链接会解析到真实常规文件并在原位原子替换内容，保留符号链接节点不变；遇到悬空链接、非常规文件、符号链接备份/受管产物或畸形的 `# >>> clash-ssh-proxy >>>` 托管块时直接失败退出（fail closed），由 `tests/test-linux.sh` 覆盖。
 
 ## SSH 一键引导与隐私边界

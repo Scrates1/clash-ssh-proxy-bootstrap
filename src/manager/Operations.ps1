@@ -1,5 +1,39 @@
 # Cross-platform manager operations and status presentation.
 
+function Restore-PreviousTargetState {
+    param(
+        $PreviousManagerConfig,
+        $PreviousTarget,
+        [switch]$RestoreRemote,
+        [switch]$RestoreLocal
+    )
+
+    if ($null -eq $PreviousTarget) {
+        return
+    }
+    if ($RestoreRemote) {
+        try {
+            Install-RemoteFiles $PreviousTarget
+        }
+        catch {
+            Write-Warning "Unable to restore remote files for '$($PreviousTarget.name)': $($_.Exception.Message)"
+        }
+    }
+    if ($RestoreLocal) {
+        try {
+            Set-TunnelTaskRegistration `
+                -ManagerConfig $PreviousManagerConfig `
+                -Target $PreviousTarget `
+                -PreviousManagerConfig $PreviousManagerConfig `
+                -PreviousTarget $PreviousTarget `
+                -ForceOverwrite
+        }
+        catch {
+            Write-Warning "Unable to restore scheduled task '$($PreviousTarget.taskName)' for '$($PreviousTarget.name)': $($_.Exception.Message)"
+        }
+    }
+}
+
 function Install-Target {
     param(
         $ManagerConfig,
@@ -14,7 +48,9 @@ function Install-Target {
     Assert-ClientTools
     Assert-IdentityFile $Target
     if (-not (Test-LocalTcpPort $ManagerConfig.proxy.localHost ([int]$ManagerConfig.proxy.localPort))) {
-        throw "Local Clash proxy is not listening on $($ManagerConfig.proxy.localHost):$($ManagerConfig.proxy.localPort)"
+        throw (New-ManagerActionException 'LOCAL_PROXY_OFFLINE' `
+            "Local Clash proxy is not listening on $($ManagerConfig.proxy.localHost):$($ManagerConfig.proxy.localPort)" `
+            @{ localProxy = "$($ManagerConfig.proxy.localHost):$($ManagerConfig.proxy.localPort)" })
     }
     if (-not (Test-RemoteConnection $Target)) {
         throw "SSH key authentication failed for $(Get-SshDestination $Target). Run bootstrap-key first."
@@ -30,12 +66,14 @@ function Install-Target {
     }
 
     $remoteInstallAttempted = $false
+    $localRegistrationAttempted = $false
     $localRegistrationCompleted = $false
     try {
         Write-Step "Installing Linux files on $($Target.name)"
         $remoteInstallAttempted = $true
         Install-RemoteFiles $Target
         Write-Step "Registering scheduled task $($Target.taskName)"
+        $localRegistrationAttempted = $true
         Register-TunnelTask $ManagerConfig $Target $PreviousManagerConfig $PreviousTarget
         $localRegistrationCompleted = $true
         if ($Target.enabled) {
@@ -56,8 +94,18 @@ function Install-Target {
                 $ManagerConfig $Target $PreviousTarget `
                 -CurrentTaskRegistered -LauncherWritten
         }
-        if ($null -eq $PreviousTarget -and $remoteInstallAttempted) {
-            Remove-NewRemoteInstallationAfterFailure $Target
+        if ($null -eq $PreviousTarget) {
+            if ($remoteInstallAttempted) {
+                Remove-NewRemoteInstallationAfterFailure $Target
+            }
+        }
+        else {
+            $restoreConfig = if ($null -ne $PreviousManagerConfig) { $PreviousManagerConfig } else { $ManagerConfig }
+            Restore-PreviousTargetState `
+                -PreviousManagerConfig $restoreConfig `
+                -PreviousTarget $PreviousTarget `
+                -RestoreRemote:$remoteInstallAttempted `
+                -RestoreLocal:$localRegistrationAttempted
         }
         throw
     }
@@ -152,9 +200,34 @@ function Remove-NewRemoteInstallationAfterFailure {
 }
 
 function Remove-TargetRemoteArtifacts {
-    param($Target)
+    param(
+        $Target,
+        [bool]$RemoveAuthorizedKey = $true
+    )
 
     Assert-ClientTools
+    $shouldRemoveKey = if ($PSBoundParameters.ContainsKey('RemoveAuthorizedKey')) {
+        $RemoveAuthorizedKey
+    }
+    elseif ($null -ne $Target.PSObject.Properties['identityManaged']) {
+        [bool]$Target.identityManaged
+    }
+    else {
+        $true
+    }
+
+    if (-not $shouldRemoveKey) {
+        $uninstallOnlyCommand = @'
+set -eu
+if [ -x "$HOME/.config/clash-ssh-proxy/uninstall-linux.sh" ]; then
+    "$HOME/.config/clash-ssh-proxy/uninstall-linux.sh" --purge
+fi
+echo "Removed clash-ssh-proxy remote integration (external SSH key preserved)"
+'@
+        Invoke-RemoteCommand $Target $uninstallOnlyCommand 'Remove Linux integration'
+        return
+    }
+
     $identity = Get-SshPublicKeyForCleanup $Target
     $encodedKey = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($identity))
     $encodedKeyLiteral = ConvertTo-ShellLiteral $encodedKey
@@ -196,11 +269,66 @@ echo "Removed clash-ssh-proxy remote integration and SSH public key"
     Invoke-RemoteCommand $Target $remoteCommand 'Remove Linux integration and SSH public key'
 }
 
+function Remove-ManagedTargetInstallation {
+    param(
+        [string]$ConfigPath,
+        $ManagerConfig,
+        $Target,
+        [switch]$SkipRemoteUninstall,
+        [switch]$DeleteIdentityFile
+    )
+
+    if ($DeleteIdentityFile) {
+        Assert-ManagedIdentityDeletable $Target
+    }
+    Assert-Administrator
+    Assert-TunnelTaskTransitionAvailable $Target $Target
+
+    Stop-TunnelTask $ManagerConfig $Target -Disable -AllowMissing
+    if (-not $SkipRemoteUninstall) {
+        if ([bool]$Target.enabled) {
+            $Target.enabled = $false
+            Set-ConfigTarget $ManagerConfig $Target
+            Save-ManagerConfig $ManagerConfig $ConfigPath
+        }
+        Remove-TargetRemoteArtifacts $Target -RemoveAuthorizedKey:([bool]$Target.identityManaged)
+    }
+
+    try {
+        Remove-TunnelTaskRegistration $Target.taskName
+        Remove-TunnelLauncher $Target
+        $ManagerConfig.targets = @($ManagerConfig.targets | Where-Object { $_.name -ne $Target.name })
+        Save-ManagerConfig $ManagerConfig $ConfigPath
+    }
+    catch {
+        if (-not $SkipRemoteUninstall) {
+            throw "Remote integration was removed for '$($Target.name)', but local cleanup failed: $($_.Exception.Message). Re-run remove with -SkipRemoteUninstall to finish local cleanup."
+        }
+        throw
+    }
+
+    $identityDeleted = $false
+    if ($DeleteIdentityFile) {
+        try {
+            Remove-ManagedSshIdentity $Target
+            $identityDeleted = $true
+        }
+        catch {
+            Write-Warning "Target '$($Target.name)' was removed, but deleting its local key file failed: $($_.Exception.Message)"
+        }
+    }
+    $keyMessage = if ($identityDeleted) { ' Dedicated SSH identity removed.' } else { '' }
+    Write-CliResult -CommandName 'remove' `
+        -Message "Removed $($Target.name).$keyMessage" `
+        -Data ([ordered]@{ id = $Target.id; name = $Target.name; identityDeleted = $identityDeleted; skippedRemoteUninstall = [bool]$SkipRemoteUninstall })
+}
+
 function Undo-CompletedTargetInstall {
     param(
         $ManagerConfig,
         $Target,
         [AllowNull()]$PreviousTarget,
+        [AllowNull()]$PreviousManagerConfig = $null,
         [switch]$RemoveRemoteInstallation
     )
 
@@ -209,6 +337,14 @@ function Undo-CompletedTargetInstall {
         -CurrentTaskRegistered -LauncherWritten
     if ($RemoveRemoteInstallation) {
         Remove-NewRemoteInstallationAfterFailure $Target
+    }
+    elseif ($null -ne $PreviousTarget) {
+        $restoreConfig = if ($null -ne $PreviousManagerConfig) { $PreviousManagerConfig } else { $ManagerConfig }
+        Restore-PreviousTargetState `
+            -PreviousManagerConfig $restoreConfig `
+            -PreviousTarget $PreviousTarget `
+            -RestoreRemote `
+            -RestoreLocal
     }
 }
 
@@ -249,13 +385,13 @@ function Invoke-EnabledTargetReconciliation {
         [int]$ConnectTimeoutMilliseconds = 100
     )
 
-    $initialConfig = Read-ManagerConfig -Path $ConfigPath
+    $initialConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
     $targetNames = @($initialConfig.targets | ForEach-Object {
         Resolve-ConfiguredTarget $initialConfig $_
     } | Where-Object { [bool]$_.enabled } | ForEach-Object { [string]$_.name })
 
     if ($targetNames.Count -eq 0) {
-        Write-Host 'No enabled targets need reconciliation.'
+        Write-CliResult -CommandName 'reconcile' -Message 'No enabled targets need reconciliation.' -Data ([ordered]@{ recovered = @(); count = 0 })
         return
     }
 
@@ -264,19 +400,20 @@ function Invoke-EnabledTargetReconciliation {
         throw "Local proxy did not become ready after $AttemptLimit checks"
     }
 
+    $recoveredTargets = New-Object 'System.Collections.Generic.List[string]'
     foreach ($targetName in $targetNames) {
         $targetLock = Enter-ConfigMutationLock -Path $ConfigPath
         try {
-            $currentConfig = Read-ManagerConfig -Path $ConfigPath
+            $currentConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
             $rawTarget = Get-ConfigTarget $currentConfig $targetName -AllowMissing
             if ($null -eq $rawTarget) {
-                Write-Host "Skipped $targetName because it was removed while reconciliation was waiting."
+                if (-not (Test-JsonOutputMode)) { Write-Host "Skipped $targetName because it was removed while reconciliation was waiting." }
                 continue
             }
 
             $target = Resolve-ConfiguredTarget $currentConfig $rawTarget
             if (-not [bool]$target.enabled) {
-                Write-Host "Skipped $targetName because it is no longer enabled."
+                if (-not (Test-JsonOutputMode)) { Write-Host "Skipped $targetName because it is no longer enabled." }
                 continue
             }
 
@@ -285,14 +422,15 @@ function Invoke-EnabledTargetReconciliation {
                 $taskState = Get-RegisteredTaskStateFast $task
                 switch ($taskState) {
                     { $_ -in @('Running', 'Queued') } {
-                        Write-Host "$targetName is already $($taskState.ToLowerInvariant())."
+                        if (-not (Test-JsonOutputMode)) { Write-Host "$targetName is already $($taskState.ToLowerInvariant())." }
                     }
                     'Missing' {
                         Write-Warning "Scheduled task '$($target.taskName)' is missing. Use update to recreate it."
                     }
                     { $_ -in @('Ready', 'Disabled') } {
                         [void](Start-TunnelTask $currentConfig $target)
-                        Write-Host "Recovered $targetName from task state $taskState."
+                        [void]$recoveredTargets.Add($targetName)
+                        if (-not (Test-JsonOutputMode)) { Write-Host "Recovered $targetName from task state $taskState." }
                     }
                     default {
                         Write-Warning "Scheduled task '$($target.taskName)' has unsupported state '$taskState'."
@@ -307,68 +445,275 @@ function Invoke-EnabledTargetReconciliation {
             Exit-ConfigMutationLock $targetLock
         }
     }
+
+    if (Test-JsonOutputMode) {
+        Write-CliResult -CommandName 'reconcile' `
+            -Message "Reconciled $($recoveredTargets.Count) target(s)." `
+            -Data ([ordered]@{ recovered = $recoveredTargets.ToArray(); count = $recoveredTargets.Count })
+    }
+}
+
+function Start-SshProbeProcess {
+    param(
+        [string]$SshExecutable,
+        $Target,
+        [string]$RemoteScript
+    )
+
+    $arguments = @(Get-SshArguments $Target) + @((Get-SshDestination $Target), (ConvertTo-RemoteScriptCommand $RemoteScript))
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $SshExecutable
+    $startInfo.Arguments = ($arguments | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        $process.Dispose()
+        throw "Unable to launch ssh.exe probe for $($Target.name)"
+    }
+    $process.StandardInput.Close()
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    return [pscustomobject]@{
+        Process = $process
+        StdoutTask = $stdoutTask
+        StderrTask = $stderrTask
+    }
+}
+
+function Test-StandardProbeFunctionsUnmocked {
+    foreach ($fnName in @('Invoke-RemoteProxyProbe', 'Get-RemoteTunnelState', 'Test-RemoteConnection', 'Invoke-RemoteProbe')) {
+        $cmd = Get-Command $fnName -ErrorAction SilentlyContinue
+        if ($null -eq $cmd -or $cmd.CommandType -ne [System.Management.Automation.CommandTypes]::Function) {
+            return $false
+        }
+        if ([string]::IsNullOrWhiteSpace($cmd.ScriptBlock.File)) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Get-TargetStatus {
     param(
         $ManagerConfig,
-        [string]$TargetName
+        [string]$TargetName,
+        [ValidateRange(1, 16)]
+        [int]$MaxParallel = 5
     )
 
     $rawTargets = @($ManagerConfig.targets)
     if (-not [string]::IsNullOrWhiteSpace($TargetName)) {
         $rawTargets = @(Get-ConfigTarget $ManagerConfig $TargetName)
     }
+    if ($rawTargets.Count -eq 0) {
+        return @()
+    }
 
-    $results = foreach ($rawTarget in $rawTargets) {
-        $statusTimer = [Diagnostics.Stopwatch]::StartNew()
+    $sshCommand = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    $useParallel = ($rawTargets.Count -ge 2) -and ($MaxParallel -gt 1) -and ($null -ne $sshCommand) -and (Test-StandardProbeFunctionsUnmocked)
+
+    if (-not $useParallel) {
+        $results = foreach ($rawTarget in $rawTargets) {
+            $statusTimer = [Diagnostics.Stopwatch]::StartNew()
+            $target = Resolve-ConfiguredTarget $ManagerConfig $rawTarget
+            $task = Get-RegisteredTaskFast $target.taskName
+            $taskState = Get-RegisteredTaskStateFast $task
+            $sshOk = $false
+            $proxyOk = $false
+            $proxyStatus = if ($target.enabled) { 'FAIL' } else { 'UNKNOWN' }
+            try {
+                Assert-IdentityFile $target
+                if (-not $target.enabled) {
+                    $proxyStatus = Get-RemoteTunnelState $target
+                    $sshOk = $proxyStatus -ne 'UNKNOWN'
+                }
+                elseif ($taskState -eq 'Running') {
+                    $proxyExitCode = Invoke-RemoteProxyProbe $target
+                    $sshOk = $proxyExitCode -ne 255
+                    $proxyOk = $proxyExitCode -eq 0
+                    $proxyStatus = if ($proxyOk) { 'OK' } else { 'FAIL' }
+                }
+                else {
+                    $sshOk = Test-RemoteConnection $target
+                }
+            }
+            catch {
+                $sshOk = $false
+                $proxyOk = $false
+            }
+            finally {
+                $statusTimer.Stop()
+            }
+
+            [pscustomobject]@{
+                Id = $target.id
+                Name = $target.name
+                Destination = Get-SshDestination $target
+                Task = $target.taskName
+                TaskState = $taskState
+                Enabled = [bool]$target.enabled
+                SSH = if ($sshOk) { 'OK' } else { 'FAIL' }
+                Proxy = $proxyStatus
+                RemotePort = $target.remoteProxyPort
+                IdentityManaged = [bool]$target.identityManaged
+                DurationMs = [math]::Round($statusTimer.Elapsed.TotalMilliseconds)
+                CheckedAt = (Get-Date).ToUniversalTime().ToString('o')
+            }
+        }
+        return @($results)
+    }
+
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($rawTarget in $rawTargets) {
         $target = Resolve-ConfiguredTarget $ManagerConfig $rawTarget
         $task = Get-RegisteredTaskFast $target.taskName
         $taskState = Get-RegisteredTaskStateFast $task
-        $sshOk = $false
-        $proxyOk = $false
-        $proxyStatus = if ($target.enabled) { 'FAIL' } else { 'UNKNOWN' }
+        $identityOk = $false
         try {
             Assert-IdentityFile $target
-            if (-not $target.enabled) {
-                $proxyStatus = Get-RemoteTunnelState $target
-                $sshOk = $proxyStatus -ne 'UNKNOWN'
-            }
-            elseif ($taskState -eq 'Running') {
-                $proxyExitCode = Invoke-RemoteProxyProbe $target
-                $sshOk = $proxyExitCode -ne 255
-                $proxyOk = $proxyExitCode -eq 0
-                $proxyStatus = if ($proxyOk) { 'OK' } else { 'FAIL' }
-            }
-            else {
-                $sshOk = Test-RemoteConnection $target
-            }
+            $identityOk = $true
         }
         catch {
-            $sshOk = $false
-            $proxyOk = $false
+            $identityOk = $false
         }
-        finally {
-            $statusTimer.Stop()
+        $probeKind = if (-not $identityOk) {
+            'none'
         }
-
-       [pscustomobject]@{
-            Id = $target.id
-           Name = $target.name
-           Destination = Get-SshDestination $target
-           Task = $target.taskName
-           TaskState = $taskState
-           Enabled = [bool]$target.enabled
-           SSH = if ($sshOk) { 'OK' } else { 'FAIL' }
-           Proxy = $proxyStatus
-           RemotePort = $target.remoteProxyPort
-            IdentityManaged = [bool]$target.identityManaged
-           DurationMs = [math]::Round($statusTimer.Elapsed.TotalMilliseconds)
-           CheckedAt = (Get-Date).ToUniversalTime().ToString('o')
-       }
+        elseif (-not $target.enabled) {
+            'disabled-state'
+        }
+        elseif ($taskState -eq 'Running') {
+            'proxy-health'
+        }
+        else {
+            'ssh-only'
+        }
+        $remoteScript = switch ($probeKind) {
+            'disabled-state' { Get-RemoteTunnelStateScript $target }
+            'proxy-health' { Get-RemoteProxyProbeScript $target }
+            'ssh-only' { 'printf REMOTE_OK' }
+            default { '' }
+        }
+        [void]$entries.Add([pscustomobject]@{
+            Target = $target
+            TaskState = $taskState
+            ProbeKind = $probeKind
+            RemoteScript = $remoteScript
+            Timer = $null
+            Handle = $null
+            ExitCode = 255
+            CompletedAt = ''
+            DurationMs = 0
+        })
     }
 
-    return @($results)
+    $queueIndex = 0
+    $running = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        while ($queueIndex -lt $entries.Count -or $running.Count -gt 0) {
+            while ($queueIndex -lt $entries.Count -and $running.Count -lt $MaxParallel) {
+                $item = $entries[$queueIndex]
+                $queueIndex++
+                $item.Timer = [Diagnostics.Stopwatch]::StartNew()
+                if ($item.ProbeKind -eq 'none') {
+                    $item.Timer.Stop()
+                    $item.DurationMs = [math]::Round($item.Timer.Elapsed.TotalMilliseconds)
+                    $item.CompletedAt = (Get-Date).ToUniversalTime().ToString('o')
+                    continue
+                }
+                try {
+                    $item.Handle = Start-SshProbeProcess -SshExecutable $sshCommand.Source -Target $item.Target -RemoteScript $item.RemoteScript
+                    [void]$running.Add($item)
+                }
+                catch {
+                    $item.Timer.Stop()
+                    $item.ExitCode = 255
+                    $item.DurationMs = [math]::Round($item.Timer.Elapsed.TotalMilliseconds)
+                    $item.CompletedAt = (Get-Date).ToUniversalTime().ToString('o')
+                }
+            }
+
+            for ($idx = $running.Count - 1; $idx -ge 0; $idx--) {
+                $activeItem = $running[$idx]
+                $proc = $activeItem.Handle.Process
+                if ($proc.HasExited -or $activeItem.Timer.ElapsedMilliseconds -ge 25000) {
+                    if (-not $proc.HasExited) {
+                        try { $proc.Kill() } catch {}
+                        [void]$proc.WaitForExit(1000)
+                        $activeItem.ExitCode = 255
+                    }
+                    else {
+                        [void]$activeItem.Handle.StdoutTask.Wait(500)
+                        [void]$activeItem.Handle.StderrTask.Wait(500)
+                        $activeItem.ExitCode = [int]$proc.ExitCode
+                    }
+                    $proc.Dispose()
+                    $activeItem.Handle = $null
+                    $activeItem.Timer.Stop()
+                    $activeItem.DurationMs = [math]::Round($activeItem.Timer.Elapsed.TotalMilliseconds)
+                    $activeItem.CompletedAt = (Get-Date).ToUniversalTime().ToString('o')
+                    $running.RemoveAt($idx)
+                }
+            }
+            if ($running.Count -gt 0) {
+                Start-Sleep -Milliseconds 30
+            }
+        }
+    }
+    finally {
+        foreach ($activeItem in $running) {
+            if ($null -ne $activeItem.Handle -and $null -ne $activeItem.Handle.Process) {
+                try {
+                    if (-not $activeItem.Handle.Process.HasExited) { $activeItem.Handle.Process.Kill() }
+                } catch {}
+                try { $activeItem.Handle.Process.Dispose() } catch {}
+            }
+        }
+    }
+
+    $parallelResults = foreach ($entry in $entries) {
+        $target = $entry.Target
+        $sshOk = $false
+        $proxyStatus = if ($target.enabled) { 'FAIL' } else { 'UNKNOWN' }
+        switch ($entry.ProbeKind) {
+            'disabled-state' {
+                $proxyStatus = switch ($entry.ExitCode) {
+                    0 { 'BLOCKED' }
+                    98 { 'LEAK' }
+                    default { 'UNKNOWN' }
+                }
+                $sshOk = $proxyStatus -ne 'UNKNOWN'
+            }
+            'proxy-health' {
+                $sshOk = $entry.ExitCode -ne 255
+                $proxyStatus = if ($entry.ExitCode -eq 0) { 'OK' } else { 'FAIL' }
+            }
+            'ssh-only' {
+                $sshOk = $entry.ExitCode -eq 0
+            }
+        }
+        [pscustomobject]@{
+            Id = $target.id
+            Name = $target.name
+            Destination = Get-SshDestination $target
+            Task = $target.taskName
+            TaskState = $entry.TaskState
+            Enabled = [bool]$target.enabled
+            SSH = if ($sshOk) { 'OK' } else { 'FAIL' }
+            Proxy = $proxyStatus
+            RemotePort = $target.remoteProxyPort
+            IdentityManaged = [bool]$target.identityManaged
+            DurationMs = $entry.DurationMs
+            CheckedAt = if (-not [string]::IsNullOrWhiteSpace($entry.CompletedAt)) { $entry.CompletedAt } else { (Get-Date).ToUniversalTime().ToString('o') }
+        }
+    }
+    return @($parallelResults)
 }
 
 function Show-Status {
@@ -591,15 +936,16 @@ Usage:
   .\proxy-manager.ps1 prepare-ssh     -Name NAME -RemoteHost HOST -RemoteUser USER [options] [-Json]
   .\proxy-manager.ps1 bootstrap-key   -Name NAME -RemoteHost HOST -RemoteUser USER [-BootstrapIdentityFile PATH] [options] [-Json]
   .\proxy-manager.ps1 add             -Name NAME -RemoteHost HOST -RemoteUser USER [options] [-Json]
-  .\proxy-manager.ps1 adopt           -Name NAME -RemoteHost HOST -RemoteUser USER -TaskName TASK [options]
+  .\proxy-manager.ps1 adopt           -Name NAME -RemoteHost HOST -RemoteUser USER -TaskName TASK [options] [-Json]
   .\proxy-manager.ps1 status          [-Name NAME] [-Json]
   .\proxy-manager.ps1 doctor          [-Config PATH] [-Json]
-  .\proxy-manager.ps1 reconcile
+  .\proxy-manager.ps1 reconcile       [-Config PATH] [-Json]
   .\proxy-manager.ps1 enable          -Name NAME [-Json]
   .\proxy-manager.ps1 disable         -Name NAME [-Json]
   .\proxy-manager.ps1 update          -Name NAME [options] [-Json]
-  .\proxy-manager.ps1 update-all
-  .\proxy-manager.ps1 remove          -Name NAME [-DeleteIdentityFile] [-Json]
+  .\proxy-manager.ps1 update-all      [options] [-Json]
+  .\proxy-manager.ps1 install-all     [options] [-Json]
+  .\proxy-manager.ps1 remove          -Name NAME [-SkipRemoteUninstall] [-DeleteIdentityFile] [-Json]
   .\proxy-manager.ps1 validate-config [-Config PATH] [-Json]
 
 Configuration defaults to:
@@ -607,7 +953,7 @@ Configuration defaults to:
 
 Important:
   * New targets receive a stable ID and a dedicated Ed25519 identity under
-    %LOCALAPPDATA%\ClashSshProxy\keys. Pass the same -TargetId to a manual
+    <config-dir>\keys. Pass the same -TargetId to a manual
     prepare-ssh/bootstrap-key/add sequence when the target is not saved yet.
   * prepare-ssh creates a local Ed25519 identity when missing and silently checks key login.
   * bootstrap-key installs the dedicated public key interactively, or non-interactively
@@ -618,12 +964,12 @@ Important:
   * reconcile waits briefly for Clash, then sequentially recovers enabled targets.
   * status performs end-to-end SSH and proxy verification, optionally for one target.
   * disable marks the target disabled locally; status verifies remote closure separately.
-  * remove clears the Windows task, Linux integration, and matching authorized_keys entry.
+  * remove clears the Windows task, Linux integration, and managed authorized_keys entry.
+    -SkipRemoteUninstall removes local state only when a Linux host is permanently offline.
     -DeleteIdentityFile additionally removes the manager-generated private key and .pub file.
-    External identity files are never deleted by the manager.
+    External identity files and unmanaged remote authorized_keys entries are never deleted.
   * Commands that modify scheduled tasks must run in elevated PowerShell.
   * Passwords are never accepted as parameters or stored.
   * The Linux reverse endpoint is always bound to 127.0.0.1.
-  * Run bootstrap-key interactively once if key authentication is not ready.
 '@ | Write-Host
 }

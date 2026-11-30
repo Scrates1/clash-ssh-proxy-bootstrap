@@ -143,8 +143,10 @@ SSH/代理状态时，仍可手动点击 Health check。
 - `Refresh local status`：只读取 Windows 本地配置、Clash 端口和计划任务状态，
   不连接 Linux，速度较快。
 - `Remove target`：先显示确认框。确认后删除 Windows 计划任务、Linux 代理 Shell
-  集成和该目标对应的 `authorized_keys` 公钥；对程序生成的专属私钥，确认框默认
-  勾选同时删除本机私钥和 `.pub` 文件。手工指定的外部私钥不会被自动删除。Linux
+  集成和该目标对应的受管 `authorized_keys` 公钥；对程序生成的专属私钥，确认框默认
+  勾选同时删除本机私钥和 `.pub` 文件（勾选“跳过远端 Linux 清理”处理离线或已退订服务器时，
+  删除私钥默认自动取消勾选以防误删，用户仍可按需手动勾选一并清理本机专属私钥）。
+  手工指定的外部私钥绝不会被删除本机文件或修改远端 `authorized_keys`。Linux
   账号本身不会删除；远端清理失败时会保留目标配置，方便重试。
 
 ### Health check

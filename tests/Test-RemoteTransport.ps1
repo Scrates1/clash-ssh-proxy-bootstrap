@@ -23,10 +23,13 @@ function Get-ReceivedRemoteScript {
     $receivedArguments = @([IO.File]::ReadAllLines($capturePath) | ForEach-Object {
         [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_))
     })
-    if ($receivedArguments.Count -ne 14 -or $receivedArguments[12] -ne 'tester@example.invalid') {
-        throw 'SSH native argument passing split or corrupted the destination or script'
+    if ($receivedArguments.Count -ne 16 -or
+        $receivedArguments[0] -ne '-F' -or
+        $receivedArguments[1] -ne 'none' -or
+        $receivedArguments[14] -ne 'tester@example.invalid') {
+        throw "SSH native argument passing split or corrupted the destination or script (count=$($receivedArguments.Count))"
     }
-    if ($receivedArguments[13] -notmatch "^printf %s '([A-Za-z0-9+/=]+)' \| base64 -d \| sh$") {
+    if ($receivedArguments[15] -notmatch "^printf %s '([A-Za-z0-9+/=]+)' \| base64 -d \| sh$") {
         throw 'Remote SSH script was not protected across native argument passing'
     }
     return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))

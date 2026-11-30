@@ -1,23 +1,14 @@
 Option Explicit
 
-Dim shell, fileSystem, repositoryRoot, commandLine
+Dim shell, fileSystem, repositoryRoot, launcherPath, argList, idx
 Set shell = CreateObject("WScript.Shell")
 Set fileSystem = CreateObject("Scripting.FileSystemObject")
 repositoryRoot = fileSystem.GetParentFolderName(WScript.ScriptFullName)
+launcherPath = repositoryRoot & "\Open-ProxyManager.vbs"
 
-commandLine = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " & _
-    QuoteArgument(repositoryRoot & "\proxy-manager-react-host.ps1") & " -OpenBrowser"
+argList = Chr(34) & launcherPath & Chr(34)
+For idx = 0 To WScript.Arguments.Count - 1
+    argList = argList & " " & Chr(34) & WScript.Arguments(idx) & Chr(34)
+Next
 
-On Error Resume Next
-shell.Run commandLine, 0, False
-If Err.Number <> 0 Then
-    shell.Popup "Unable to start the React UI:" & vbCrLf & Err.Description, _
-        0, "Clash SSH Proxy Manager", 16
-    WScript.Quit 1
-End If
-On Error GoTo 0
-WScript.Quit 0
-
-Function QuoteArgument(ByVal value)
-    QuoteArgument = Chr(34) & value & Chr(34)
-End Function
+WScript.Quit shell.Run("wscript.exe //Nologo " & argList, 0, (WScript.Arguments.Count > 0))

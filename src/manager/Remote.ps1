@@ -15,12 +15,13 @@ function Install-RemoteFiles {
     Invoke-RemoteCommand $Target "set -eu; test ! -e $quotedStage; mkdir -m 700 $quotedStage" 'Create remote staging directory'
 
     try {
+        $scpPath = Resolve-SystemExecutable -SystemRelativePath 'OpenSSH\scp.exe' -FallbackCommandName 'scp.exe'
         $scpArguments = @(Get-ScpArguments $Target) + @(
             '-r',
             $linuxSource,
             "$(Get-SshDestination $Target):$remoteStage/"
         )
-        Invoke-NativeChecked -FilePath 'scp.exe' -ArgumentList $scpArguments -Description 'Upload Linux installer'
+        Invoke-NativeChecked -FilePath $scpPath -ArgumentList $scpArguments -Description 'Upload Linux installer'
 
         $extra = (@($Target.noProxyExtra) -join ',')
         $installer = "$remoteStage/linux/install-linux.sh"
@@ -28,11 +29,27 @@ function Install-RemoteFiles {
         Invoke-RemoteCommand $Target $remoteCommand 'Install Linux account proxy'
     }
     finally {
-        $cleanupArguments = @(Get-SshArguments $Target) + @(
-            (Get-SshDestination $Target),
-            "test ! -d $quotedStage || rm -r -- $quotedStage"
-        )
-        & ssh.exe @cleanupArguments *> $null
+        $hadLastExit = Test-Path Variable:\LASTEXITCODE
+        $prevLastExit = if ($hadLastExit) { $global:LASTEXITCODE } else { 0 }
+        $prevErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $sshCleanup = Get-Command ssh.exe -ErrorAction SilentlyContinue
+            if ($null -ne $sshCleanup) {
+                $cleanupArguments = @(Get-SshArguments $Target) + @(
+                    (Get-SshDestination $Target),
+                    "test ! -d $quotedStage || rm -r -- $quotedStage"
+                )
+                & $sshCleanup.Source @cleanupArguments 1> $null 2> $null
+            }
+        }
+        catch {}
+        finally {
+            $ErrorActionPreference = $prevErrorAction
+            if ($hadLastExit) {
+                $global:LASTEXITCODE = $prevLastExit
+            }
+        }
     }
 }
 
@@ -69,6 +86,11 @@ function Invoke-RemoteProxyProbe {
     param($Target)
     # Probe the configured port ourselves, including targets with older runtime
     # files whose check-linux.sh may still honor a health endpoint in NO_PROXY.
+    return Invoke-RemoteProbe $Target (Get-RemoteProxyProbeScript $Target)
+}
+
+function Get-RemoteProxyProbeScript {
+    param($Target)
     $proxyUrl = ConvertTo-ShellLiteral "http://127.0.0.1:$($Target.remoteProxyPort)"
     $command = @'
 set -eu
@@ -79,7 +101,7 @@ for url in https://www.gstatic.com/generate_204 https://cp.cloudflare.com/genera
 done
 exit 1
 '@.Replace('__PROXY_URL__', $proxyUrl)
-    return Invoke-RemoteProbe $Target $command
+    return $command
 }
 
 function Test-RemoteProxy {
@@ -102,16 +124,18 @@ function Wait-RemoteProxy {
     return $false
 }
 
-function Get-RemoteTunnelState {
+function Get-RemoteTunnelStateScript {
     param($Target)
     $probe = "</dev/tcp/127.0.0.1/$($Target.remoteProxyPort)"
-    $command = "command -v timeout >/dev/null 2>&1 && ! timeout 2 bash -c $(ConvertTo-ShellLiteral $probe) >/dev/null 2>&1"
-    $exitCode = Invoke-RemoteProbe $Target $command
-    if ($exitCode -eq 0) {
-        return 'BLOCKED'
+    return "command -v timeout >/dev/null 2>&1 || exit 3; command -v bash >/dev/null 2>&1 || exit 3; timeout 2 bash -c $(ConvertTo-ShellLiteral $probe) >/dev/null 2>&1; result=`$?; case `$result in 0) exit 98 ;; 1) exit 0 ;; *) exit 3 ;; esac"
+}
+
+function Get-RemoteTunnelState {
+    param($Target)
+    $exitCode = Invoke-RemoteProbe $Target (Get-RemoteTunnelStateScript $Target)
+    switch ($exitCode) {
+        0 { return 'BLOCKED' }
+        98 { return 'LEAK' }
+        default { return 'UNKNOWN' }
     }
-    if ($exitCode -eq 255) {
-        return 'UNKNOWN'
-    }
-    return 'LEAK'
 }

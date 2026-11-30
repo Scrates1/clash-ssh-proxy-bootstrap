@@ -93,9 +93,7 @@ function Assert-SecureLauncherDirectory {
         throw "Task launcher directory still inherits permissions: $Path"
     }
     try {
-        $ownerSid = ([Security.Principal.NTAccount]$acl.Owner).Translate(
-            [Security.Principal.SecurityIdentifier]
-        ).Value
+        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     }
     catch {}
     if ($ownerSid -notin @('S-1-5-18', 'S-1-5-32-544')) {
@@ -103,8 +101,9 @@ function Assert-SecureLauncherDirectory {
     }
     $expectedSids = @('S-1-5-18', 'S-1-5-32-544')
     $observedSids = @{}
-    foreach ($entry in @($acl.Access)) {
-        $sid = $entry.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+    $rawRules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    foreach ($entry in @($rawRules)) {
+        $sid = [string]$entry.IdentityReference.Value
         if ($entry.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
             $sid -notin $expectedSids -or
             ($entry.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne
@@ -121,7 +120,7 @@ function Assert-SecureLauncherDirectory {
 function Initialize-SecureLauncherDirectory {
     param([string]$Path)
 
-    $icaclsCommand = Get-Command icacls.exe -ErrorAction Stop
+    $icaclsPath = Resolve-SystemExecutable -SystemRelativePath 'icacls.exe' -FallbackCommandName 'icacls.exe' -RequireTrustedLocation
     $launcherRoot = Split-Path -Parent $Path
     foreach ($directoryPath in @($launcherRoot, $Path)) {
         if (Test-Path -LiteralPath $directoryPath) {
@@ -134,13 +133,13 @@ function Initialize-SecureLauncherDirectory {
         else {
             New-Item -ItemType Directory -Path $directoryPath | Out-Null
         }
-        Invoke-NativeChecked $icaclsCommand.Source @(
-            $directoryPath, '/setowner', '*S-1-5-32-544'
+        Invoke-NativeChecked $icaclsPath @(
+            $directoryPath, '/setowner', '*S-1-5-32-544', '/T'
         ) 'Secure task launcher directory owner' | Out-Null
-        Invoke-NativeChecked $icaclsCommand.Source @(
-            $directoryPath, '/reset'
+        Invoke-NativeChecked $icaclsPath @(
+            $directoryPath, '/reset', '/T'
         ) 'Reset task launcher directory permissions' | Out-Null
-        Invoke-NativeChecked $icaclsCommand.Source @(
+        Invoke-NativeChecked $icaclsPath @(
             $directoryPath, '/inheritance:r', '/grant:r',
             '*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)'
         ) 'Secure task launcher directory permissions' | Out-Null
@@ -155,23 +154,31 @@ function Write-TunnelLauncher {
     )
 
     $launcherPath = Get-TunnelLauncherPath $Target
-    $legacyStatusPath = $launcherPath + '.status'
     $launcherDirectory = Split-Path -Parent $launcherPath
     Initialize-SecureLauncherDirectory $launcherDirectory | Out-Null
 
+    if (Test-Path -LiteralPath $launcherPath) {
+        $existingLauncher = Get-Item -LiteralPath $launcherPath -Force
+        if ($existingLauncher.PSIsContainer -or (($existingLauncher.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Task launcher path must be a regular file: $launcherPath"
+        }
+    }
+
     $content = Get-TunnelLauncherContent $SshCommandLine
-    $temporaryPath = "$launcherPath.$PID.tmp"
+    $temporaryPath = "$launcherPath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     $encoding = New-Object Text.UnicodeEncoding($false, $true)
     try {
         [IO.File]::WriteAllText($temporaryPath, ($content + "`r`n"), $encoding)
-        Move-Item -LiteralPath $temporaryPath -Destination $launcherPath -Force
-        if (Test-Path -LiteralPath $legacyStatusPath -PathType Leaf) {
-            Remove-Item -LiteralPath $legacyStatusPath -Force
+        if (Test-Path -LiteralPath $launcherPath -PathType Leaf) {
+            [IO.File]::Replace($temporaryPath, $launcherPath, [NullString]::Value, $false)
+        }
+        else {
+            [IO.File]::Move($temporaryPath, $launcherPath)
         }
     }
     finally {
         if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
-            Remove-Item -LiteralPath $temporaryPath -Force
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
         }
     }
     Assert-SecureLauncherDirectory $launcherDirectory
@@ -182,10 +189,8 @@ function Remove-TunnelLauncher {
     param($Target)
 
     $launcherPath = Get-TunnelLauncherPath $Target
-    foreach ($path in @($launcherPath, ($launcherPath + '.status'))) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            Remove-Item -LiteralPath $path -Force
-        }
+    if (Test-Path -LiteralPath $launcherPath -PathType Leaf) {
+        Remove-Item -LiteralPath $launcherPath -Force
     }
     $launcherDirectory = Split-Path -Parent $launcherPath
     if ((Test-Path -LiteralPath $launcherDirectory -PathType Container) -and
@@ -330,25 +335,24 @@ function Disable-FailedTunnelInstall {
     }
 }
 
-function Register-TunnelTask {
+function Set-TunnelTaskRegistration {
     param(
         $ManagerConfig,
         $Target,
         [AllowNull()]$PreviousManagerConfig,
-        [AllowNull()]$PreviousTarget
+        [AllowNull()]$PreviousTarget,
+        [switch]$ForceOverwrite
     )
 
-    Assert-Administrator
-    Assert-TunnelTaskTransitionAvailable $Target $PreviousTarget
     $invocation = Get-TunnelSshInvocation $ManagerConfig $Target
-    $wscriptCommand = Get-Command wscript.exe -ErrorAction Stop
+    $wscriptPath = Resolve-SystemExecutable -SystemRelativePath 'wscript.exe' -FallbackCommandName 'wscript.exe' -RequireTrustedLocation
     $destination = Get-SshDestination $Target
     $launcherPath = Get-TunnelLauncherPath $Target
     $taskArgumentValues = @('//B', '//Nologo', $launcherPath)
     $taskArgumentLine = ($taskArgumentValues | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
     $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
-    $action = New-ScheduledTaskAction -Execute $wscriptCommand.Source -Argument $taskArgumentLine
+    $action = New-ScheduledTaskAction -Execute $wscriptPath -Argument $taskArgumentLine
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
     $trigger.Delay = 'PT15S'
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
@@ -368,25 +372,28 @@ function Register-TunnelTask {
         -Settings $settings `
         -Description "Managed by clash-ssh-proxy-bootstrap; target=$($Target.name); destination=$destination"
 
-    $sameTaskUpdate = $null -ne $PreviousTarget -and
-        (Test-SameScheduledTaskName $Target.taskName $PreviousTarget.taskName)
-    $transitionStarted = $false
-    $launcherWritten = $false
-    $currentTaskRegistered = $false
+    $sameTaskUpdate = $ForceOverwrite -or ($null -ne $PreviousTarget -and
+        (Test-SameScheduledTaskName $Target.taskName $PreviousTarget.taskName))
+    $stateTracker = [ordered]@{
+        TransitionStarted = $false
+        LauncherWritten = $false
+        CurrentTaskRegistered = $false
+    }
+
     try {
         if ($null -ne $PreviousTarget) {
             $oldConfig = if ($null -ne $PreviousManagerConfig) { $PreviousManagerConfig } else { $ManagerConfig }
             Stop-TunnelTask $oldConfig $PreviousTarget -Disable -AllowMissing
-            $transitionStarted = $true
+            $stateTracker.TransitionStarted = $true
             if (-not $sameTaskUpdate) {
                 Remove-TunnelTaskRegistration $PreviousTarget.taskName
             }
         }
         else {
-            $transitionStarted = $true
+            $stateTracker.TransitionStarted = $true
         }
 
-        $launcherWritten = $true
+        $stateTracker.LauncherWritten = $true
         Write-TunnelLauncher $Target $invocation.CommandLine | Out-Null
         if ($sameTaskUpdate) {
             Register-ScheduledTask -TaskName $Target.taskName -InputObject $definition -Force | Out-Null
@@ -394,7 +401,7 @@ function Register-TunnelTask {
         else {
             Register-ScheduledTask -TaskName $Target.taskName -InputObject $definition | Out-Null
         }
-        $currentTaskRegistered = $true
+        $stateTracker.CurrentTaskRegistered = $true
         if (-not $Target.enabled) {
             Disable-ScheduledTask -TaskName $Target.taskName | Out-Null
             $state = (Get-ScheduledTask -TaskName $Target.taskName).State
@@ -417,11 +424,32 @@ function Register-TunnelTask {
         }
     }
     catch {
-        if ($transitionStarted) {
+        $_.Exception.Data['TunnelRegistrationState'] = $stateTracker
+        throw
+    }
+}
+
+function Register-TunnelTask {
+    param(
+        $ManagerConfig,
+        $Target,
+        [AllowNull()]$PreviousManagerConfig,
+        [AllowNull()]$PreviousTarget
+    )
+
+    Assert-Administrator
+    Assert-TunnelTaskTransitionAvailable $Target $PreviousTarget
+    try {
+        Set-TunnelTaskRegistration -ManagerConfig $ManagerConfig -Target $Target `
+            -PreviousManagerConfig $PreviousManagerConfig -PreviousTarget $PreviousTarget
+    }
+    catch {
+        $regState = $_.Exception.Data['TunnelRegistrationState']
+        if ($null -ne $regState -and [bool]$regState.TransitionStarted) {
             Disable-FailedTunnelInstall `
                 $ManagerConfig $Target $PreviousTarget `
-                -CurrentTaskRegistered:$currentTaskRegistered `
-                -LauncherWritten:$launcherWritten
+                -CurrentTaskRegistered:([bool]$regState.CurrentTaskRegistered) `
+                -LauncherWritten:([bool]$regState.LauncherWritten)
         }
         throw
     }

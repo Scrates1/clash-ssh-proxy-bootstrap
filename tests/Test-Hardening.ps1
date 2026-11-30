@@ -189,7 +189,7 @@ Set-StrictMode -Version Latest
         $bridgeTokens = $null
         $bridgeErrors = $null
         $bridgeAst = [Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path (Split-Path -Parent $ManagerPath) 'proxy-manager-react-host.ps1'),
+            (Join-Path (Split-Path -Parent $ManagerPath) 'src/ui/Bridge.ps1'),
             [ref]$bridgeTokens, [ref]$bridgeErrors
         )
         foreach ($bridgeFunctionName in @('Get-PropertyValue', 'Get-TargetCommandParameters')) {
@@ -423,6 +423,28 @@ Set-StrictMode -Version Latest
         if (Test-ManagedTunnelCommandLine $nearMiss $invocation) {
             throw "Unrelated SSH command line matched the managed tunnel: $nearMiss"
         }
+    }
+        $legacyCommandLine = ($invocation.LegacyArguments | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
+    if (-not (Test-ManagedTunnelCommandLine ("`"$($invocation.Executable)`" $legacyCommandLine") $invocation)) {
+        throw 'Legacy pre-v1.2.1 tunnel command line (without -F none) was not recognized during upgrade shutdown'
+    }
+    $programFilesSsh = Join-Path $env:ProgramFiles 'OpenSSH\ssh.exe'
+    if (-not (Test-ManagedTunnelCommandLine ("`"$programFilesSsh`" $legacyCommandLine") $invocation $programFilesSsh)) {
+        throw 'Legacy tunnel running from ProgramFiles OpenSSH was not recognized during executable + argument upgrade migration'
+    }
+    $fakeVbsPath = Join-Path $TemporaryRoot 'legacy-launcher.vbs'
+    $customLegacyExe = 'D:\Tools\OpenSSH\ssh.exe'
+    [IO.File]::WriteAllText($fakeVbsPath, (Get-TunnelLauncherContent -SshCommandLine "`"$customLegacyExe`" $legacyCommandLine"), (New-Object Text.UTF8Encoding($false)))
+    $origLauncherPathFn = (Get-Command Get-TunnelLauncherPath).ScriptBlock
+    try {
+        Set-Item Function:Get-TunnelLauncherPath -Value { param($Target) return $fakeVbsPath }
+        $customInvocation = Get-TunnelSshInvocation $unicodeConfig $signatureTarget
+        if (-not (Test-ManagedTunnelCommandLine ("`"$customLegacyExe`" $legacyCommandLine") $customInvocation $customLegacyExe)) {
+            throw 'Custom SSH executable recorded in real VBS shell.Run launcher was not parsed or matched during upgrade'
+        }
+    }
+    finally {
+        Set-Item Function:Get-TunnelLauncherPath -Value $origLauncherPathFn
     }
     if (Test-ManagedTunnelCommandLine `
         $invocation.CommandLine `
@@ -914,7 +936,7 @@ Set-StrictMode -Version Latest
         'Assert-RemoteProxyPortAvailable',
         'Install-RemoteFiles', 'Register-TunnelTask',
         'Wait-RemoteProxy', 'Disable-FailedTunnelInstall',
-        'Remove-NewRemoteInstallationAfterFailure', 'Write-Step'
+        'Remove-NewRemoteInstallationAfterFailure', 'Restore-PreviousTargetState', 'Write-Step'
     )
     $originalFunctions = @{}
     foreach ($functionName in $functionNames) {
@@ -983,6 +1005,10 @@ Set-StrictMode -Version Latest
             param($Target)
             [void]$script:InstallEvents.Add('remote-rollback')
         }
+        Set-Item Function:Restore-PreviousTargetState -Value {
+            param($PreviousManagerConfig, $PreviousTarget, [switch]$RestoreRemote, [switch]$RestoreLocal)
+            [void]$script:InstallEvents.Add('restore-previous')
+        }
         Set-Item Function:Write-Step -Value { param([string]$Message) }
 
         $managerConfig = New-DefaultConfig
@@ -1031,6 +1057,9 @@ Set-StrictMode -Version Latest
         }
         if ($script:InstallEvents.Contains('port-preflight')) {
             throw 'Updating a target treated its own running tunnel as a port conflict'
+        }
+        if ($script:InstallEvents -notcontains 'restore-previous' -or $script:InstallEvents.Contains('remote-rollback')) {
+            throw "Failed update did not invoke Restore-PreviousTargetState: $($script:InstallEvents -join '|')"
         }
         foreach ($fieldName in @('host', 'user')) {
             $script:InstallEvents.Clear()
@@ -1086,7 +1115,7 @@ Set-StrictMode -Version Latest
     $bridgeTokens = $null
     $bridgeErrors = $null
     $bridgeAst = [Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path (Split-Path -Parent $ManagerPath) 'proxy-manager-react-host.ps1'),
+        (Join-Path (Split-Path -Parent $ManagerPath) 'src/ui/Bridge.ps1'),
         [ref]$bridgeTokens, [ref]$bridgeErrors
     )
     foreach ($bridgeFunctionName in @('Get-PropertyValue', 'Get-TargetCommandParameters', 'Invoke-ApiAction')) {
@@ -1201,19 +1230,21 @@ Set-StrictMode -Version Latest
             if ($null -ne $iconGraphic.Icon) { $iconGraphic.Icon.Dispose() }
             Remove-NativeIconHandle $iconGraphic.Handle
         }
-        $script:TrayState = @{ PendingWindowCloseAt = $null }
+        $script:TrayState = @{ LastWindowClosedAt = $null; ExitRequested = $false }
         Register-ManagerWindowClosed
-        if ($null -eq $script:TrayState.PendingWindowCloseAt) {
-            throw 'Register-ManagerWindowClosed did not schedule a pending close check'
+        if ($null -eq $script:TrayState.LastWindowClosedAt -or $script:TrayState.ExitRequested) {
+            throw 'Register-ManagerWindowClosed unexpectedly requested host exit instead of keeping resident tray'
         }
         Clear-ManagerWindowClosed
-        if ($null -ne $script:TrayState.PendingWindowCloseAt) {
-            throw 'Clear-ManagerWindowClosed did not cancel a pending close check on refresh'
+        if ($null -ne $script:TrayState.LastWindowClosedAt) {
+            throw 'Clear-ManagerWindowClosed did not clear LastWindowClosedAt on browser activity'
         }
         $script:TrayState = $null
 
-        # Verify GitHub Release update version comparison, URL allowlist, and local cache behavior.
+        # Verify GitHub Release update version comparison, URL allowlist, negative backoff, and local cache behavior.
         . (Join-Path (Split-Path -Parent $ManagerPath) 'src/ui/UpdateCheck.ps1')
+        $repoRootForUpdate = Split-Path -Parent $ManagerPath
+        $expectedRepoVersion = (Get-Content -Raw -LiteralPath (Join-Path $repoRootForUpdate 'VERSION')).Trim()
         if ((ConvertTo-NormalizedReleaseVersion 'v1.2.0') -ne '1.2.0' -or
             $null -ne (ConvertTo-NormalizedReleaseVersion 'v1.2.0-beta.1') -or
             $null -ne (ConvertTo-NormalizedReleaseVersion 'invalid')) {
@@ -1228,22 +1259,245 @@ Set-StrictMode -Version Latest
             (Resolve-SafeReleaseUrl 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v1.3.0') -ne 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v1.3.0') {
             throw 'Resolve-SafeReleaseUrl did not enforce the repository GitHub Releases allowlist'
         }
-        $repoRootForUpdate = Split-Path -Parent $ManagerPath
         $skippedUpdate = Get-ManagerUpdateStatus -ConfigPath $validConfigPath -SkipNetwork -RepositoryRoot $repoRootForUpdate
-        if ($skippedUpdate.currentVersion -ne '1.2.0' -or $skippedUpdate.updateAvailable) {
+        if ($skippedUpdate.currentVersion -ne $expectedRepoVersion -or $skippedUpdate.updateAvailable) {
             throw 'Get-ManagerUpdateStatus -SkipNetwork returned unexpected state'
         }
         $cachePath = Get-ManagerUpdateCachePath $validConfigPath
         $freshIso = (Get-Date).ToUniversalTime().ToString('o')
         Write-ManagerUpdateCache -CachePath $cachePath -Entry @{
             checkedAt = $freshIso
-            latestVersion = '1.3.0'
-            releaseUrl = 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v1.3.0'
+            latestVersion = '99.0.0'
+            releaseUrl = 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.0.0'
             publishedAt = '2026-12-01T00:00:00Z'
         }
         $cachedUpdate = Get-ManagerUpdateStatus -ConfigPath $validConfigPath -RepositoryRoot $repoRootForUpdate
-        if (-not $cachedUpdate.updateAvailable -or $cachedUpdate.latestVersion -ne '1.3.0' -or $cachedUpdate.currentVersion -ne '1.2.0') {
+        if (-not $cachedUpdate.updateAvailable -or $cachedUpdate.latestVersion -ne '99.0.0' -or $cachedUpdate.currentVersion -ne $expectedRepoVersion) {
             throw 'Get-ManagerUpdateStatus did not serve a fresh cached release update'
+        }
+        $staleIso = (Get-Date).ToUniversalTime().AddHours(-24).ToString('o')
+        Write-ManagerUpdateCache -CachePath $cachePath -Entry @{
+            checkedAt = $staleIso
+            failedAt = $freshIso
+            latestVersion = '99.0.0'
+            releaseUrl = 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.0.0'
+            publishedAt = '2026-12-01T00:00:00Z'
+        }
+        if (-not (Test-ManagerUpdateCacheFresh -ConfigPath $validConfigPath)) {
+            throw 'Negative backoff window did not mark recent failed update check as fresh'
+        }
+        $backoffUpdate = Get-ManagerUpdateStatus -ConfigPath $validConfigPath -RepositoryRoot $repoRootForUpdate
+        if (-not $backoffUpdate.updateAvailable -or $backoffUpdate.latestVersion -ne '99.0.0') {
+            throw 'Negative backoff discarded previously cached release update metadata'
+        }
+
+        # Verify root JSON array rejection, -WhatIf guard, CLI -Json error envelope, and external key preservation.
+        $arrayConfigPath = Join-Path $tempRoot 'array-config.json'
+        Write-AtomicUtf8File -Path $arrayConfigPath -Content '[{"version":1,"targets":[]}]'
+        $arrayRejected = $false
+        try { [void](Read-ManagerConfig $arrayConfigPath) } catch { $arrayRejected = $true }
+        if (-not $arrayRejected) {
+            throw 'Read-ManagerConfig accepted a root JSON array instead of a JSON object'
+        }
+
+        $savedExitBeforeWhatIf = if (Test-Path Variable:\LASTEXITCODE) { $global:LASTEXITCODE } else { 0 }
+        try {
+            $whatIfRaw = & $ManagerPath enable -Name 'nonexistent' -Config $validConfigPath -WhatIf -Json
+            $whatIfExit = $LASTEXITCODE
+        }
+        finally {
+            $global:LASTEXITCODE = $savedExitBeforeWhatIf
+        }
+        $whatIfParsed = $whatIfRaw | ConvertFrom-Json
+        if ($whatIfExit -ne 1 -or $whatIfParsed.ok -ne $false -or $whatIfParsed.code -ne 'WHATIF_NOT_SUPPORTED') {
+            throw "Expected exit 1 and WHATIF_NOT_SUPPORTED JSON error for enable -WhatIf, got exit=$whatIfExit body=$whatIfRaw"
+        }
+
+        # Verify trusted executable check rejects user-writable temp paths and Windows\tracing, and accepts System32 binaries.
+        $untrustedExe = Join-Path $tempRoot 'fake-ssh.exe'
+        [IO.File]::WriteAllText($untrustedExe, 'stub')
+        if (Test-TrustedWindowsExecutablePath $untrustedExe) {
+            throw 'Test-TrustedWindowsExecutablePath accepted a binary inside a user-writable temp directory'
+        }
+        $windowsTracingDir = Join-Path $env:SystemRoot 'tracing'
+        if ((Test-Path -LiteralPath $windowsTracingDir -PathType Container) -and (Test-PathProtectedFromUnprivilegedWrite $windowsTracingDir)) {
+            throw 'Test-PathProtectedFromUnprivilegedWrite accepted user-writable C:\Windows\tracing'
+        }
+        $systemCmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+        if (-not (Test-TrustedWindowsExecutablePath $systemCmd)) {
+            throw 'Test-TrustedWindowsExecutablePath rejected System32\cmd.exe'
+        }
+        $winPs51 = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        if (Test-Path -LiteralPath $winPs51 -PathType Leaf) {
+            $commonScript = Join-Path (Split-Path -Parent $ManagerPath) 'src/Common.ps1'
+            $poisonPsi = New-Object Diagnostics.ProcessStartInfo
+            $poisonPsi.FileName = $winPs51
+            $poisonPsi.UseShellExecute = $false
+            $poisonPsi.CreateNoWindow = $true
+            $poisonPsi.RedirectStandardOutput = $true
+            $poisonPsi.RedirectStandardError = $true
+            $poisonPsi.EnvironmentVariables['PSModulePath'] = "C:\Program Files\PowerShell\7\Modules;C:\Users\Public\Documents\PowerShell\Modules;$($env:PSModulePath)"
+            $poisonPsi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -Command `". '$($commonScript.Replace("'", "''"))'; if (Test-TrustedWindowsExecutablePath '$($systemCmd.Replace("'", "''"))') { 'TRUSTED_OK' } else { exit 3 }`""
+            $poisonProc = [Diagnostics.Process]::Start($poisonPsi)
+            try {
+                $poisonOut = $poisonProc.StandardOutput.ReadToEnd().Trim()
+                $poisonErr = $poisonProc.StandardError.ReadToEnd().Trim()
+                [void]$poisonProc.WaitForExit(15000)
+                if ($poisonProc.ExitCode -ne 0 -or $poisonOut -ne 'TRUSTED_OK') {
+                    throw "PS 5.1 child with inherited PS 7 PSModulePath failed trusted-executable check (exit=$($poisonProc.ExitCode), out=$poisonOut, err=$poisonErr)"
+                }
+            }
+            finally {
+                $poisonProc.Dispose()
+            }
+        }
+
+        # Verify async CLI worker subprocess exits 0 (not 255) when prepare-ssh probes an unreachable port (Ready=false).
+        . (Join-Path (Split-Path -Parent $ManagerPath) 'src/ui/Bridge.ps1')
+        $script:RepositoryRoot = Split-Path -Parent $ManagerPath
+        $script:ManagerPath = $ManagerPath
+        $script:Config = $validConfigPath
+        $prepWorker = Start-CliJsonSubprocess -Command 'prepare-ssh' -Parameters @{
+            Name = 'async-prep-edge'
+            TargetId = 'tgt-22222222222222222222222222222222'
+            RemoteHost = '127.0.0.1'
+            RemoteUser = 'tester'
+            SshPort = 1
+            RemoteProxyPort = 17897
+        }
+        if (-not $prepWorker.Process.WaitForExit(20000)) {
+            try { $prepWorker.Process.Kill() } catch {}
+            throw 'Async prepare-ssh subprocess timed out'
+        }
+        $prepResult = Read-CompletedWorkerOutput $prepWorker
+        $prepParsed = if (-not [string]::IsNullOrWhiteSpace($prepResult.Stdout)) { $prepResult.Stdout | ConvertFrom-Json } else { $null }
+        if ($prepResult.ExitCode -ne 0 -or $null -eq $prepParsed -or $prepParsed.Ready -ne $false) {
+            throw "Async prepare-ssh subprocess returned ExitCode=$($prepResult.ExitCode) Stdout=$($prepResult.Stdout) Stderr=$($prepResult.Stderr)"
+        }
+
+        # Verify normal tray exit waits for in-flight bridge mutations before returning 'exit'.
+        $script:MockMutationsInFlight = $true
+        $origInFlight = (Get-Command Test-BridgeMutationsInFlight).ScriptBlock
+        try {
+            Set-Item Function:Test-BridgeMutationsInFlight -Value { return $script:MockMutationsInFlight }
+            $script:TrayState = @{
+                OpenRequested = $false
+                DisableAllRequested = $false
+                ExitAfterDisableAll = $false
+                WaitingForExitDrain = $false
+                ExitRequested = $true
+                ToggleTarget = $null
+                NotifyIcon = $null
+            }
+            $pumpWhileBusy = Invoke-ManagerTrayPump -Url 'http://127.0.0.1:17997/' -ConfigPath $validConfigPath -ManagerPath $ManagerPath
+            if ($pumpWhileBusy -ne 'continue' -or -not $script:TrayState.WaitingForExitDrain) {
+                throw 'Tray exit did not wait for in-flight mutations before exiting'
+            }
+            $script:MockMutationsInFlight = $false
+            $pumpAfterDrain = Invoke-ManagerTrayPump -Url 'http://127.0.0.1:17997/' -ConfigPath $validConfigPath -ManagerPath $ManagerPath
+            if ($pumpAfterDrain -ne 'exit') {
+                throw 'Tray exit did not finish once in-flight mutations drained'
+            }
+        }
+        finally {
+            $script:TrayState = $null
+            Set-Item Function:Test-BridgeMutationsInFlight -Value $origInFlight
+        }
+
+        # Verify stale StateEpoch status results are discarded even while a mutation is still active.
+        $script:CapturedEpochResponses = New-Object 'System.Collections.Generic.List[object]'
+        $origWriteJson = (Get-Command Write-JsonResponse).ScriptBlock
+        $origReadWorker = (Get-Command Read-CompletedWorkerOutput).ScriptBlock
+        $origStartStateJob = (Get-Command Start-NewActiveStateJob).ScriptBlock
+        try {
+            Set-Item Function:Write-JsonResponse -Value {
+                param($Context, [int]$StatusCode, $Value)
+                [void]$script:CapturedEpochResponses.Add([pscustomobject]@{ Status = $StatusCode; Payload = $Value })
+            }
+            Set-Item Function:Read-CompletedWorkerOutput -Value {
+                param($Worker)
+                return [pscustomobject]@{
+                    ExitCode = 0
+                    Stdout = ([string]$Worker.MockStdout)
+                    Stderr = ''
+                }
+            }
+            $script:SpawnedFreshStateJobs = 0
+            Set-Item Function:Start-NewActiveStateJob -Value {
+                $script:SpawnedFreshStateJobs++
+                return [pscustomobject]@{
+                    StateEpoch = $script:StateEpoch
+                    StartedAt = [Diagnostics.Stopwatch]::StartNew()
+                    Process = [pscustomobject]@{ HasExited = $true }
+                    MockStdout = '[{"Name":"epoch-edge","TaskState":"Disabled","SSH":"UNKNOWN","Proxy":"BLOCKED"}]'
+                }
+            }
+            $epochConfigPath = Join-Path $tempRoot 'epoch-config.json'
+            Write-AtomicUtf8File -Path $epochConfigPath -Content '{"version":1,"proxy":{"localHost":"127.0.0.1","localPort":7897},"defaults":{"sshPort":22,"identityFile":"~/.ssh/id_ed25519","remoteProxyPort":17897,"noProxyExtra":[]},"targets":[{"name":"epoch-edge","host":"203.0.113.10","user":"ubuntu","enabled":false,"taskName":"ClashProxyTo-epoch-edge"}]}'
+            $script:Config = $epochConfigPath
+            $script:StateEpoch = 2
+            $script:PendingStateContexts.Clear()
+            [void]$script:PendingStateContexts.Add([pscustomobject]@{ Tag = 'client-1' })
+            $script:ActiveStateJob = [pscustomobject]@{
+                StateEpoch = 1
+                StartedAt = [Diagnostics.Stopwatch]::StartNew()
+                Process = [pscustomobject]@{ HasExited = $true }
+                MockStdout = '[{"Name":"epoch-edge","TaskState":"Running","SSH":"OK","Proxy":"OK"}]'
+            }
+            $script:ActiveMutationJob = [pscustomobject]@{
+                Item = [pscustomobject]@{ Source = 'tray'; Context = $null; Command = 'disable'; TargetName = 'epoch-edge' }
+                Worker = [pscustomobject]@{
+                    StartedAt = [Diagnostics.Stopwatch]::StartNew()
+                    Process = [pscustomobject]@{ HasExited = $false }
+                }
+            }
+            Step-AsyncBridgeJobs
+            if ($script:CapturedEpochResponses.Count -ne 0 -or $script:PendingStateContexts.Count -ne 1) {
+                throw 'Bridge published a stale StateEpoch status snapshot while a mutation was still active'
+            }
+            $script:ActiveMutationJob = $null
+            Step-AsyncBridgeJobs
+            Step-AsyncBridgeJobs
+            if ($script:CapturedEpochResponses.Count -ne 1 -or
+                $script:SpawnedFreshStateJobs -ne 1 -or
+                $script:CapturedEpochResponses[0].Payload.targets[0].taskState -ne 'Disabled' -or
+                $script:CapturedEpochResponses[0].Payload.targets[0].proxy -ne 'BLOCKED') {
+                throw 'Bridge did not wait for active mutation drain and publish fresh post-mutation state'
+            }
+        }
+        finally {
+            $script:ActiveStateJob = $null
+            $script:ActiveMutationJob = $null
+            $script:PendingStateContexts.Clear()
+            Set-Item Function:Write-JsonResponse -Value $origWriteJson
+            Set-Item Function:Read-CompletedWorkerOutput -Value $origReadWorker
+            Set-Item Function:Start-NewActiveStateJob -Value $origStartStateJob
+        }
+
+        $script:CapturedExternalCleanupCmd = ''
+        $origRemoteCmd = (Get-Command Invoke-RemoteCommand).ScriptBlock
+        try {
+            Set-Item Function:Invoke-RemoteCommand -Value {
+                param($Target, $RemoteCommand, $Description)
+                $script:CapturedExternalCleanupCmd = $RemoteCommand
+            }
+            $externalKeyTarget = [pscustomobject]@{
+                id = 'tgt-ext'
+                name = 'ext-target'
+                host = '203.0.113.10'
+                user = 'ubuntu'
+                sshPort = 22
+                identityFile = (Join-Path $tempRoot 'external-missing.key')
+                identityManaged = $false
+            }
+            Remove-TargetRemoteArtifacts $externalKeyTarget -RemoveAuthorizedKey:$false
+            if ($script:CapturedExternalCleanupCmd -match 'authorized_keys' -or
+                $script:CapturedExternalCleanupCmd -notmatch 'uninstall-linux\.sh') {
+                throw 'Remove-TargetRemoteArtifacts touched authorized_keys for an unmanaged external SSH key'
+            }
+        }
+        finally {
+            Set-Item Function:Invoke-RemoteCommand -Value $origRemoteCmd
         }
     }
     finally {

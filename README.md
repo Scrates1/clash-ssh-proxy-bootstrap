@@ -57,9 +57,9 @@ one target does not affect the others.
 Normal use does not require npm, Node.js, Docker, a database, or a separate web server. `Open-ProxyManager.cmd`
 is available as a fallback launcher, though VBS is preferred to avoid a brief console flash.
 
-When you close the window (`X`), if background proxy tunnels are active, the manager minimizes to the Windows
-system tray (click the tray icon to reopen; right-click to **Exit (Keep Tunnels Running)** or
-**Stop All Tunnels & Exit**). If no tunnels are active, the tray host exits automatically.
+When you close the window (`X`), the manager stays resident in the Windows system tray without stopping
+active tunnels (click the tray icon to reopen; right-click for **Disable All Tunnels**,
+**Disable All & Exit**, or **Exit Tray (Keep Tunnels)**).
 
 ### 2. Check the prerequisites
 
