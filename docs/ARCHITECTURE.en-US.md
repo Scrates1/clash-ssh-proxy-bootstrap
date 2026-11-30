@@ -54,6 +54,7 @@ clash-ssh-proxy-bootstrap/
 │       ├── Bootstrap.ps1          # Pre-elevation wakeup, Medium-IL browser launch, system tray, UI child tracking
 │       ├── Bridge.ps1             # Non-blocking async CLI subprocess scheduler, state coalescing, action queue
 │       ├── Http.ps1               # Static path traversal guards, Origin/UTF-8 body validation, CSP headers, smoke test
+│       ├── SelfUpdate.ps1         # SHA-256 archive/trusted-Git self-updater, rollback transaction, host handoff
 │       └── UpdateCheck.ps1        # 12-hour cached GitHub Releases update checker with negative backoff & Clash fallback
 ├── linux/
 │   ├── install-linux.sh           # Linux startup validation, one-time backup, runtime install, atomic updates

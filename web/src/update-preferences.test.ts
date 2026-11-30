@@ -64,4 +64,18 @@ describe('update reminder preferences', () => {
     store.set('clash-ssh-proxy-update-prefs', '{invalid-json')
     expect(readUpdatePreferences()).toEqual(defaultUpdatePreferences)
   })
+
+  it('always surfaces local disk version drift even when remote reminders are disabled or skipped', () => {
+    const disabled = { autoCheck: false, skippedVersion: '99.0.0', snoozedUntil: Date.now() + DEFAULT_REMIND_LATER_MS }
+    const drifted: UpdateStatus = {
+      currentVersion: '1.3.0',
+      diskVersion: '1.4.0',
+      restartRequired: true,
+      latestVersion: '1.4.0',
+      updateAvailable: false,
+      releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest',
+    }
+    expect(shouldShowUpdateBanner(drifted, disabled, Date.now())).toBe(true)
+    expect(shouldShowSidebarUpdateBadge(drifted, disabled)).toBe(true)
+  })
 })

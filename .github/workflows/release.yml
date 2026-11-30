@@ -116,6 +116,7 @@ jobs:
             "${prefix}/proxy-manager.ps1" \
             "${prefix}/proxy-manager-react-host.ps1" \
             "${prefix}/src/ui/Bridge.ps1" \
+            "${prefix}/src/ui/SelfUpdate.ps1" \
             "${prefix}/web/dist/index.html" \
             "${prefix}/linux/install-linux.sh"; do
             if ! grep -Fxq "${required}" <<< "${entries}"; then

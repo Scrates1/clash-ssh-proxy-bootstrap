@@ -5,7 +5,7 @@
   <h1>Clash SSH Proxy Manager</h1>
   <p><strong>在 Windows 上，用一个清晰的本地 UI 管理远程 Linux 主机的 Clash SSH 代理隧道。</strong></p>
   <p>
-    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip"><strong>下载 v1.3.0 ZIP</strong></a>
+    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.4.0/clash-ssh-proxy-bootstrap-1.4.0.zip"><strong>下载 v1.4.0 ZIP</strong></a>
     ·
     <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest">所有发行版</a>
     ·
@@ -47,7 +47,7 @@
 
 ### 1. 下载并启动
 
-1. 下载 [clash-ssh-proxy-bootstrap-1.3.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.3.0/clash-ssh-proxy-bootstrap-1.3.0.zip)（或访问 [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)）并解压。
+1. 下载 [clash-ssh-proxy-bootstrap-1.4.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.4.0/clash-ssh-proxy-bootstrap-1.4.0.zip)（或访问 [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)）并解压。
 2. 保持 `Open-ProxyManager.vbs`、`web/dist` 和其他文件的目录结构不变。
 3. 双击 `Open-ProxyManager.vbs`。
 4. 出现 Windows UAC 提示时选择“是”，随后管理器会打开本机 React UI。

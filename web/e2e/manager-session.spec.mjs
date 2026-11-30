@@ -541,14 +541,15 @@ for (const language of ['en', 'zh-CN']) {
   test(`supports remind later, skip version, and disabling update reminders in ${language}`, async ({ page }) => {
     const chinese = language === 'zh-CN'
     let manualChecks = 0
-    await page.route('**/api/update', (route) => {
+    await page.route(/\/api\/update(?:\?|$)/, (route) => {
       if (route.request().method() === 'POST') manualChecks++
       return route.fulfill({
         json: {
           currentVersion: expectedVersion,
-          latestVersion: '1.3.0',
+          latestVersion: '99.0.0',
           updateAvailable: true,
-          releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v1.3.0',
+          canSelfUpdate: true,
+          releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.0.0',
           publishedAt: '2026-12-01T00:00:00Z',
           checkedAt: '2026-12-01T00:05:00Z',
           checkFailed: false,
@@ -557,11 +558,12 @@ for (const language of ['en', 'zh-CN']) {
     })
     await showFixtureState(page, [], language)
     const banner = page.locator('.update-banner')
-    await expect(banner).toContainText('v1.3.0')
+    await expect(banner).toContainText('v99.0.0')
+    await expect(banner.getByRole('button', { name: chinese ? '一键升级至 v99.0.0' : 'Update to v99.0.0', exact: true })).toBeVisible()
 
     await banner.getByRole('button', { name: chinese ? '稍后提醒' : 'Remind later', exact: true }).click()
     await expect(banner).toHaveCount(0)
-    await expect(page.locator('.sidebar-footer .update-pill')).toContainText('v1.3.0')
+    await expect(page.locator('.sidebar-footer .update-pill')).toContainText('v99.0.0')
 
     await page.locator('.sidebar-footer .update-pill').click()
     await page.getByRole('button', { name: chinese ? '检查更新' : 'Check for updates', exact: true }).click()
@@ -569,12 +571,12 @@ for (const language of ['en', 'zh-CN']) {
 
     await page.locator('.nav-item').filter({ hasText: chinese ? '总览' : 'Overview' }).click()
     await expect(banner).toBeVisible()
-    await banner.getByRole('button', { name: chinese ? '跳过 v1.3.0' : 'Skip v1.3.0', exact: true }).click()
+    await banner.getByRole('button', { name: chinese ? '跳过 v99.0.0' : 'Skip v99.0.0', exact: true }).click()
     await expect(banner).toHaveCount(0)
     await expect(page.locator('.sidebar-footer .update-pill')).toHaveCount(0)
 
     await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
-    await expect(page.locator('.settings-update-note')).toContainText('v1.3.0')
+    await expect(page.locator('.settings-update-note')).toContainText('v99.0.0')
     await page.getByRole('button', { name: chinese ? '检查更新' : 'Check for updates', exact: true }).click()
     await expect.poll(() => manualChecks).toBe(2)
 
@@ -583,5 +585,107 @@ for (const language of ['en', 'zh-CN']) {
     await banner.getByRole('button', { name: chinese ? '不再提示' : 'Don’t remind again', exact: true }).click()
     await expect(banner).toHaveCount(0)
     await expect(page.locator('.sidebar-footer .update-pill')).toHaveCount(0)
+  })
+}
+
+for (const language of ['en', 'zh-CN']) {
+  test(`drives in-app self-update download, restart handoff, and sync-all-targets in ${language}`, async ({ page }) => {
+    const chinese = language === 'zh-CN'
+    let phase = 'available'
+    let applyCalls = 0
+    let restartCalls = 0
+    const dispatchedActions = []
+
+    await page.route('**/api/action', async (route) => {
+      const body = JSON.parse(route.request().postData() || '{}')
+      dispatchedActions.push(body)
+      await route.fulfill({ json: { ok: true, message: 'All targets were updated.' } })
+    })
+
+    await page.route('**/api/update/apply', async (route) => {
+      applyCalls++
+      phase = 'downloading'
+      setTimeout(() => { phase = 'ready' }, 250)
+      await route.fulfill({
+        status: 202,
+        json: { jobId: 'job-test-1', state: 'running', stage: 'downloading', targetVersion: '99.1.0', error: '', code: '' },
+      })
+    })
+
+    await page.route('**/api/update/restart', async (route) => {
+      restartCalls++
+      phase = 'restarted'
+      await route.fulfill({ json: { ok: true, restarting: true, targetVersion: '99.1.0' } })
+    })
+
+    await page.route(/\/api\/update(?:\?|$)/, async (route) => {
+      if (phase === 'available') {
+        return route.fulfill({
+          json: {
+            currentVersion: expectedVersion,
+            diskVersion: expectedVersion,
+            restartRequired: false,
+            latestVersion: '99.1.0',
+            updateAvailable: true,
+            canSelfUpdate: true,
+            releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.1.0',
+          },
+        })
+      }
+      if (phase === 'downloading') {
+        return route.fulfill({
+          json: {
+            currentVersion: expectedVersion,
+            diskVersion: expectedVersion,
+            restartRequired: false,
+            latestVersion: '99.1.0',
+            updateAvailable: true,
+            canSelfUpdate: true,
+            releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.1.0',
+            selfUpdate: { jobId: 'job-test-1', state: 'running', stage: 'downloading', targetVersion: '99.1.0' },
+          },
+        })
+      }
+      if (phase === 'ready') {
+        return route.fulfill({
+          json: {
+            currentVersion: expectedVersion,
+            diskVersion: '99.1.0',
+            restartRequired: true,
+            latestVersion: '99.1.0',
+            updateAvailable: false,
+            canSelfUpdate: true,
+            releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.1.0',
+            selfUpdate: { jobId: 'job-test-1', state: 'ready-to-restart', stage: 'ready', targetVersion: '99.1.0' },
+          },
+        })
+      }
+      return route.fulfill({
+        json: {
+          currentVersion: '99.1.0',
+          diskVersion: '99.1.0',
+          restartRequired: false,
+          latestVersion: '99.1.0',
+          updateAvailable: false,
+          canSelfUpdate: true,
+          releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v99.1.0',
+          checkedAt: '2026-12-01T00:10:00Z',
+        },
+      })
+    })
+
+    await showFixtureState(page, [primaryTarget], language)
+    const banner = page.locator('.update-banner')
+    await banner.getByRole('button', { name: chinese ? '一键升级至 v99.1.0' : 'Update to v99.1.0', exact: true }).click()
+
+    await expect.poll(() => applyCalls).toBe(1)
+    await expect.poll(() => restartCalls).toBe(1)
+    await expect(page.locator('.error-banner')).toHaveCount(0)
+    await expect(page.locator('.sidebar-footer .version')).toHaveText('v99.1.0')
+
+    await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
+    await page.getByRole('button', { name: chinese ? '同步更新所有目标脚本' : 'Sync all target scripts', exact: true }).click()
+    await expect.poll(() => dispatchedActions.length).toBe(1)
+    expect(dispatchedActions[0]).toMatchObject({ command: 'update-all' })
   })
 }

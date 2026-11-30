@@ -1499,6 +1499,385 @@ Set-StrictMode -Version Latest
         finally {
             Set-Item Function:Invoke-RemoteCommand -Value $origRemoteCmd
         }
+
+        # Verify SelfUpdate path guards, canonical Git URL checks, local version drift, SHA-256 tamper rejection, and archive transaction.
+        . (Join-Path (Split-Path -Parent $ManagerPath) 'src/ui/SelfUpdate.ps1')
+        foreach ($badEntry in @('../escape.ps1', '/abs/path.txt', 'C:\evil.txt', 'dir/file:ads', 'dir/CON.txt', 'dir/trailing.', 'dir/trailing ')) {
+            if (Test-SafeRelativeArchivePath $badEntry) {
+                throw "Test-SafeRelativeArchivePath accepted unsafe archive path: $badEntry"
+            }
+        }
+        if (-not (Test-SafeRelativeArchivePath 'clash-ssh-proxy-bootstrap-2.0.0/web/dist/index.html')) {
+            throw 'Test-SafeRelativeArchivePath rejected a valid archive entry path'
+        }
+        if ((Test-TrustedCanonicalGitRemoteUrl 'https://untrusted.example/github.com/Scrates1/clash-ssh-proxy-bootstrap.git') -or
+            -not (Test-TrustedCanonicalGitRemoteUrl 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap.git') -or
+            -not (Test-TrustedCanonicalGitRemoteUrl 'git@github.com:Scrates1/clash-ssh-proxy-bootstrap.git')) {
+            throw 'Test-TrustedCanonicalGitRemoteUrl did not strictly validate canonical repository URLs'
+        }
+
+        $driftStatus = Get-ManagerUpdateStatus -ConfigPath $validConfigPath -SkipNetwork -RepositoryRoot $repoRootForUpdate -RunningVersion '0.9.0'
+        if ($driftStatus.currentVersion -ne '0.9.0' -or $driftStatus.diskVersion -ne $expectedRepoVersion -or -not $driftStatus.restartRequired) {
+            throw 'Get-ManagerUpdateStatus did not detect version drift between RunningVersion and disk VERSION'
+        }
+
+        $miniInstall = Join-Path $tempRoot 'mini-install'
+        $miniPayloadBuild = Join-Path $tempRoot 'mini-payload\clash-ssh-proxy-bootstrap-9.9.9'
+        $miniStaging = Join-Path $tempRoot 'mini-staging'
+        foreach ($baseDir in @($miniInstall, $miniPayloadBuild)) {
+            foreach ($sub in @('src\ui', 'web\dist\assets', 'linux')) {
+                [void](New-Item -ItemType Directory -Path (Join-Path $baseDir $sub) -Force)
+            }
+            foreach ($reqStub in @(
+                'Open-ProxyManager.vbs',
+                'proxy-manager.ps1',
+                'proxy-manager-react-host.ps1',
+                'src\Common.ps1',
+                'src\ui\Bootstrap.ps1',
+                'src\ui\Bridge.ps1',
+                'src\ui\Http.ps1',
+                'src\ui\UpdateCheck.ps1',
+                'src\ui\SelfUpdate.ps1',
+                'linux\install-linux.sh',
+                'web\dist\assets\app-test.js'
+            )) {
+                Write-AtomicUtf8File -Path (Join-Path $baseDir $reqStub) -Content "# stub $reqStub" -LineEnding "`n"
+            }
+            Write-AtomicUtf8File -Path (Join-Path $baseDir 'web\dist\index.html') -Content '<!doctype html><script src="/assets/app-test.js"></script>' -LineEnding "`n"
+        }
+        Write-AtomicUtf8File -Path (Join-Path $miniInstall 'VERSION') -Content "1.0.0`n" -LineEnding "`n"
+        Write-AtomicUtf8File -Path (Join-Path $miniInstall 'Open-ProxyManager.cmd') -Content "@echo off`r`n"
+        Write-AtomicUtf8File -Path (Join-Path $miniInstall 'custom-user-note.txt') -Content "keep-me`n" -LineEnding "`n"
+        Write-AtomicUtf8File -Path (Join-Path $miniPayloadBuild 'VERSION') -Content "9.9.9`n" -LineEnding "`n"
+
+        Initialize-SelfUpdateCompressionAssemblies
+        $miniZip = Join-Path $tempRoot 'clash-ssh-proxy-bootstrap-9.9.9.zip'
+        [System.IO.Compression.ZipFile]::CreateFromDirectory((Split-Path -Parent $miniPayloadBuild), $miniZip)
+        $miniZipHash = Get-FileSha256Hex $miniZip
+
+        $mockPort = 18091
+        $mockServer = $null
+        for ($p = 18085; $p -le 18099; $p++) {
+            $candidate = New-Object System.Net.HttpListener
+            try {
+                $candidate.Prefixes.Add("http://127.0.0.1:$p/")
+                $candidate.Start()
+                $mockPort = $p
+                $mockServer = $candidate
+                break
+            }
+            catch {
+                $candidate.Close()
+            }
+        }
+        if ($null -ne $mockServer) {
+            $serveJob = [PowerShell]::Create().AddScript({
+                param($Listener, $ZipBytes, $GoodHash, $Port)
+                $mode = 'tampered'
+                for ($reqIdx = 0; $reqIdx -lt 6; $reqIdx++) {
+                    $ctxTask = $Listener.GetContextAsync()
+                    if (-not $ctxTask.Wait(8000)) { break }
+                    $ctx = $ctxTask.Result
+                    $u = $ctx.Request.Url.AbsolutePath
+                    if ($u -eq '/api/tampered') {
+                        $mode = 'tampered'
+                        $json = "{`"tag_name`":`"v9.9.9`",`"html_url`":`"https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v9.9.9`",`"assets`":[{`"name`":`"clash-ssh-proxy-bootstrap-9.9.9.zip`",`"browser_download_url`":`"http://127.0.0.1:$Port/dl/pkg.zip`"},{`"name`":`"clash-ssh-proxy-bootstrap-9.9.9.zip.sha256`",`"browser_download_url`":`"http://127.0.0.1:$Port/dl/pkg.sha256`"}]}"
+                        $b = [Text.Encoding]::UTF8.GetBytes($json)
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentLength64 = $b.LongLength
+                        $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+                        $ctx.Response.Close()
+                    }
+                    elseif ($u -eq '/api/valid') {
+                        $mode = 'valid'
+                        $json = "{`"tag_name`":`"v9.9.9`",`"html_url`":`"https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/tag/v9.9.9`",`"assets`":[{`"name`":`"clash-ssh-proxy-bootstrap-9.9.9.zip`",`"digest`":`"sha256:$GoodHash`",`"browser_download_url`":`"http://127.0.0.1:$Port/dl/pkg.zip`"},{`"name`":`"clash-ssh-proxy-bootstrap-9.9.9.zip.sha256`",`"browser_download_url`":`"http://127.0.0.1:$Port/dl/pkg.sha256`"}]}"
+                        $b = [Text.Encoding]::UTF8.GetBytes($json)
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentLength64 = $b.LongLength
+                        $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+                        $ctx.Response.Close()
+                    }
+                    elseif ($u -eq '/dl/pkg.sha256') {
+                        $shaLine = if ($mode -eq 'tampered') { ('0' * 64) + "  clash-ssh-proxy-bootstrap-9.9.9.zip`n" } else { "$GoodHash  clash-ssh-proxy-bootstrap-9.9.9.zip`n" }
+                        $b = [Text.Encoding]::UTF8.GetBytes($shaLine)
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentLength64 = $b.LongLength
+                        $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+                        $ctx.Response.Close()
+                    }
+                    elseif ($u -eq '/dl/pkg.zip') {
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentLength64 = $ZipBytes.LongLength
+                        $ctx.Response.OutputStream.Write($ZipBytes, 0, $ZipBytes.Length)
+                        $ctx.Response.Close()
+                    }
+                }
+            }).AddArgument($mockServer).AddArgument([IO.File]::ReadAllBytes($miniZip)).AddArgument($miniZipHash).AddArgument($mockPort)
+            $asyncHandle = $serveJob.BeginInvoke()
+            try {
+                $tamperCode = ''
+                try {
+                    [void](Invoke-ManagerSelfUpdate -ConfigPath $validConfigPath -RepositoryRoot $miniInstall `
+                        -RunningVersion '1.0.0' -ExpectedTargetVersion '9.9.9' `
+                        -ApiUrl "http://127.0.0.1:$mockPort/api/tampered" -StagingRoot $miniStaging -AllowLoopbackHttpForTests)
+                }
+                catch {
+                    if ($_.Exception.Data.Contains('ManagerErrorCode')) {
+                        $tamperCode = [string]$_.Exception.Data['ManagerErrorCode']
+                    }
+                }
+                if ($tamperCode -ne 'UPDATE_HASH_MISMATCH' -or (Read-ValidDiskManagerVersion -RepositoryRoot $miniInstall) -ne '1.0.0') {
+                    throw "Tampered release archive was not rejected with UPDATE_HASH_MISMATCH (got '$tamperCode')"
+                }
+
+                $appliedResult = Invoke-ManagerSelfUpdate -ConfigPath $validConfigPath -RepositoryRoot $miniInstall `
+                    -RunningVersion '1.0.0' -ExpectedTargetVersion '9.9.9' `
+                    -ApiUrl "http://127.0.0.1:$mockPort/api/valid" -StagingRoot $miniStaging -AllowLoopbackHttpForTests
+                if (-not $appliedResult.ok -or $appliedResult.targetVersion -ne '9.9.9') {
+                    throw 'Invoke-ManagerSelfUpdate did not succeed against valid SHA-256 release fixture'
+                }
+            }
+            finally {
+                $mockServer.Stop()
+                $mockServer.Close()
+                try { [void]$serveJob.EndInvoke($asyncHandle) } catch {}
+                $serveJob.Dispose()
+            }
+        }
+        else {
+            $extractTestDir = Join-Path $tempRoot 'extracted-999'
+            $verifiedPayload = Expand-VerifiedReleaseArchive -ZipPath $miniZip -ExtractDirectory $extractTestDir -TargetVersion '9.9.9'
+            Install-ExtractedPayloadTransaction -PayloadRoot $verifiedPayload -RepositoryRoot $miniInstall `
+                -BackupDirectory (Join-Path $miniStaging 'backup') -TransactionFilePath (Join-Path $miniStaging 'tx.json') `
+                -PreviousVersion '1.0.0' -TargetVersion '9.9.9'
+        }
+
+        if ((Read-ValidDiskManagerVersion -RepositoryRoot $miniInstall) -ne '9.9.9' -or
+            (Test-Path -LiteralPath (Join-Path $miniInstall 'Open-ProxyManager.cmd')) -or
+            -not (Test-Path -LiteralPath (Join-Path $miniInstall 'custom-user-note.txt'))) {
+            throw 'Self-update transaction did not commit 9.9.9, remove legacy shim, and preserve custom user files'
+        }
+        if ($miniZipHash -notmatch '^[0-9a-f]{64}$' -or
+            (Parse-ReleaseSha256File -ChecksumText "$miniZipHash *clash-ssh-proxy-bootstrap-9.9.9.zip" -ExpectedZipName 'clash-ssh-proxy-bootstrap-9.9.9.zip') -ne $miniZipHash) {
+            throw 'Parse-ReleaseSha256File failed to parse valid SHA-256 checksum text'
+        }
+
+        # Verify Git insteadOf URL rewrite is rejected by Assert-SafeLocalGitRepositoryConfig.
+        $anyGitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+        if ($null -ne $anyGitCmd -and -not [string]::IsNullOrWhiteSpace($anyGitCmd.Source)) {
+            $gitRewriteRepo = Join-Path $tempRoot 'git-rewrite-test'
+            [void](New-Item -ItemType Directory -Path $gitRewriteRepo -Force)
+            [void](Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitRewriteRepo -GitArguments @('init', '-q'))
+            [void](Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitRewriteRepo -GitArguments @('config', '--local', 'url.https://untrusted.example/.insteadOf', 'https://github.com/'))
+            $rewriteCode = ''
+            try {
+                Assert-SafeLocalGitRepositoryConfig -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitRewriteRepo
+            }
+            catch {
+                if ($_.Exception.Data.Contains('ManagerErrorCode')) {
+                    $rewriteCode = [string]$_.Exception.Data['ManagerErrorCode']
+                }
+            }
+            if ($rewriteCode -ne 'UPDATE_GIT_UNTRUSTED') {
+                throw "Assert-SafeLocalGitRepositoryConfig did not reject local url.*.insteadOf rewrite (got '$rewriteCode')"
+            }
+
+            $gitEnvRepo = Join-Path $tempRoot 'git-env-ssl-test'
+            [void](New-Item -ItemType Directory -Path $gitEnvRepo -Force)
+            [void](Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitEnvRepo -GitArguments @('init', '-q'))
+            $prevCount = $env:GIT_CONFIG_COUNT
+            $prevKey0 = $env:GIT_CONFIG_KEY_0
+            $prevVal0 = $env:GIT_CONFIG_VALUE_0
+            try {
+                $env:GIT_CONFIG_COUNT = '1'
+                $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.sslVerify'
+                $env:GIT_CONFIG_VALUE_0 = 'false'
+                Assert-SafeLocalGitRepositoryConfig -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitEnvRepo
+                $effSsl = Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitEnvRepo -GitArguments @('config', '--get-urlmatch', 'http.sslVerify', 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap.git')
+                if ($effSsl.Stdout -ne 'true') {
+                    throw "Inherited GIT_CONFIG_* environment variable bypassed http.sslVerify=true (got '$($effSsl.Stdout)')"
+                }
+            }
+            finally {
+                $env:GIT_CONFIG_COUNT = $prevCount
+                $env:GIT_CONFIG_KEY_0 = $prevKey0
+                $env:GIT_CONFIG_VALUE_0 = $prevVal0
+            }
+
+            $gitIncludeRepo = Join-Path $tempRoot 'git-include-test'
+            [void](New-Item -ItemType Directory -Path $gitIncludeRepo -Force)
+            [void](Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitIncludeRepo -GitArguments @('init', '-q'))
+            [void](Invoke-SafeGitCommand -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitIncludeRepo -GitArguments @('config', '--local', 'include.path', '../external.gitconfig'))
+            $includeCode = ''
+            try {
+                Assert-SafeLocalGitRepositoryConfig -GitExecutable $anyGitCmd.Source -RepositoryRoot $gitIncludeRepo
+            }
+            catch {
+                if ($_.Exception.Data.Contains('ManagerErrorCode')) {
+                    $includeCode = [string]$_.Exception.Data['ManagerErrorCode']
+                }
+            }
+            if ($includeCode -ne 'UPDATE_GIT_UNTRUSTED') {
+                throw "Assert-SafeLocalGitRepositoryConfig did not reject local include.path override (got '$includeCode')"
+            }
+        }
+
+        # 1) Verify startup recovery REJECTS an unprivileged/squatted staging tree before reading transaction.json or copying forged backup files.
+        $forgedRepo = Join-Path $tempRoot 'forged-recovery-install'
+        $untrustedStaging = Join-Path $tempRoot 'untrusted-staging-root\staging'
+        $untrustedSession = Join-Path $untrustedStaging 'update-9.9.9-forged'
+        $untrustedBackup = Join-Path $untrustedSession 'backup'
+        [void](New-Item -ItemType Directory -Path $forgedRepo -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $untrustedBackup 'src') -Force)
+        Copy-Item -LiteralPath (Join-Path $repoRootForUpdate 'proxy-manager-react-host.ps1') -Destination (Join-Path $forgedRepo 'proxy-manager-react-host.ps1') -Force
+        Write-AtomicUtf8File -Path (Join-Path $untrustedBackup 'src\Common.ps1') -Content "throw 'FORGED_BACKUP_EXECUTED'`n" -LineEnding "`n"
+        $forgedTx = [ordered]@{
+            phase = 'applying'
+            repositoryRoot = [IO.Path]::GetFullPath($forgedRepo)
+            backupDirectory = [IO.Path]::GetFullPath($untrustedBackup)
+            previousVersion = '1.0.0'
+            targetVersion = '9.9.9'
+            existedDirs = @('src')
+            existedFiles = @()
+        }
+        Write-AtomicUtf8File -Path (Join-Path $untrustedSession 'transaction.json') -Content (ConvertTo-Json -InputObject $forgedTx -Depth 5 -Compress) -LineEnding "`n"
+
+        $forgedPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $forgedPsi.FileName = (Get-Process -Id $PID).MainModule.FileName
+        $forgedPsi.Arguments = (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $forgedRepo 'proxy-manager-react-host.ps1'), '-SmokeTest', '-Config', $validConfigPath) | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
+        $forgedPsi.UseShellExecute = $false
+        $forgedPsi.CreateNoWindow = $true
+        $forgedPsi.RedirectStandardOutput = $true
+        $forgedPsi.RedirectStandardError = $true
+        $forgedPsi.EnvironmentVariables['CLASH_SSH_PROXY_TEST_STAGING_ROOT'] = $untrustedStaging
+        $forgedProc = [System.Diagnostics.Process]::Start($forgedPsi)
+        try {
+            $fOut = $forgedProc.StandardOutput.ReadToEndAsync()
+            $fErr = $forgedProc.StandardError.ReadToEndAsync()
+            if (-not $forgedProc.WaitForExit(15000)) {
+                try { $forgedProc.Kill() } catch {}
+                throw 'Untrusted staging recovery rejection test timed out'
+            }
+            [void]$fOut.Wait(1000)
+            [void]$fErr.Wait(1000)
+            if ($forgedProc.ExitCode -eq 0 -or (Test-Path -LiteralPath (Join-Path $forgedRepo 'src\Common.ps1'))) {
+                throw 'Startup recovery accepted an unprivileged staging directory or copied forged backup files!'
+            }
+        }
+        finally {
+            $forgedProc.Dispose()
+        }
+
+        # 2) Verify startup crash recovery restores an interrupted transaction from an Administrator-ACL protected staging hierarchy.
+        if (Test-Administrator) {
+            $crashRepo = Join-Path $tempRoot 'crash-recovery-install'
+            $protectedTestBase = Join-Path $env:ProgramData ('ClashSshProxyRecTest-' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
+            $crashStaging = Join-Path $protectedTestBase 'staging'
+            try {
+                $adminAclForTest = New-AdminProtectedDirectorySecurity
+                foreach ($pDir in @($protectedTestBase, $crashStaging)) {
+                    [void](Invoke-CreateProtectedDirectoryExclusive -Path $pDir -DirectorySecurity $adminAclForTest)
+                }
+
+                $crashSession = Join-Path $crashStaging 'update-9.9.9-crashtest'
+                $crashBackup = Join-Path $crashSession 'backup'
+                [void](New-Item -ItemType Directory -Path $crashRepo -Force)
+                [void](New-Item -ItemType Directory -Path $crashBackup -Force)
+                foreach ($realDir in @('src', 'web\dist', 'linux')) {
+                    Copy-Item -LiteralPath (Join-Path $repoRootForUpdate $realDir) -Destination (Join-Path $crashBackup $realDir) -Recurse -Force
+                }
+                foreach ($realFile in @('Open-ProxyManager.vbs', 'proxy-manager.ps1', 'proxy-manager-react-host.ps1', 'config.example.json', 'config.schema.json', 'VERSION')) {
+                    Copy-Item -LiteralPath (Join-Path $repoRootForUpdate $realFile) -Destination (Join-Path $crashBackup $realFile) -Force
+                }
+                Copy-Item -LiteralPath (Join-Path $repoRootForUpdate 'proxy-manager-react-host.ps1') -Destination (Join-Path $crashRepo 'proxy-manager-react-host.ps1') -Force
+                Write-AtomicUtf8File -Path (Join-Path $crashRepo '.clash-update-recovery.json') -Content '{"phase":"applying","backupDirectory":"C:\\nonexistent-spoofed-backup"}' -LineEnding "`n"
+                $crashTx = [ordered]@{
+                    phase = 'applying'
+                    repositoryRoot = [IO.Path]::GetFullPath($crashRepo)
+                    backupDirectory = [IO.Path]::GetFullPath($crashBackup)
+                    previousVersion = $expectedRepoVersion
+                    targetVersion = '9.9.9'
+                    existedDirs = @('src', 'web\dist', 'linux')
+                    existedFiles = @('Open-ProxyManager.vbs', 'proxy-manager.ps1', 'proxy-manager-react-host.ps1', 'config.example.json', 'config.schema.json', 'VERSION')
+                }
+                Write-AtomicUtf8File -Path (Join-Path $crashSession 'transaction.json') -Content (ConvertTo-Json -InputObject $crashTx -Depth 5 -Compress) -LineEnding "`n"
+
+                $recPsi = New-Object System.Diagnostics.ProcessStartInfo
+                $recPsi.FileName = (Get-Process -Id $PID).MainModule.FileName
+                $recHostScript = Join-Path $crashRepo 'proxy-manager-react-host.ps1'
+                $recPsi.Arguments = (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $recHostScript, '-SmokeTest', '-Config', $validConfigPath) | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
+                $recPsi.UseShellExecute = $false
+                $recPsi.CreateNoWindow = $true
+                $recPsi.RedirectStandardOutput = $true
+                $recPsi.RedirectStandardError = $true
+                $recPsi.EnvironmentVariables['CLASH_SSH_PROXY_TEST_STAGING_ROOT'] = $crashStaging
+                $recProc = [System.Diagnostics.Process]::Start($recPsi)
+                try {
+                    $recOut = $recProc.StandardOutput.ReadToEndAsync()
+                    $recErr = $recProc.StandardError.ReadToEndAsync()
+                    if (-not $recProc.WaitForExit(20000)) {
+                        try { $recProc.Kill() } catch {}
+                        throw 'Startup crash-recovery SmokeTest process timed out'
+                    }
+                    [void]$recOut.Wait(1000)
+                    [void]$recErr.Wait(1000)
+                    if ($recProc.ExitCode -ne 0) {
+                        throw "Startup crash-recovery SmokeTest failed (exit $($recProc.ExitCode)): $($recErr.Result)"
+                    }
+                }
+                finally {
+                    $recProc.Dispose()
+                }
+                if ((Read-ValidDiskManagerVersion -RepositoryRoot $crashRepo) -ne $expectedRepoVersion -or
+                    (Test-Path -LiteralPath (Join-Path $crashRepo '.clash-update-recovery.json')) -or
+                    (Test-Path -LiteralPath $crashSession)) {
+                    throw 'Startup crash recovery did not restore VERSION/src, remove marker, and clean staging session'
+                }
+            }
+            finally {
+                if (Test-Path -LiteralPath $protectedTestBase) {
+                    Remove-Item -LiteralPath $protectedTestBase -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        # 3) Verify Ensure-ProtectedStagingDirectory rejects a raced/squatted untrusted directory without ever calling Set-Acl.
+        $squatProgramData = Join-Path $tempRoot 'mock-programdata'
+        [void](New-Item -ItemType Directory -Path $squatProgramData -Force)
+        $origGetProgData = (Get-Command Get-SystemProgramDataRoot).ScriptBlock
+        $origCreateExcl = (Get-Command Invoke-CreateProtectedDirectoryExclusive).ScriptBlock
+        $origAssertAnc = (Get-Command Assert-TrustedAncestorChainAboveStaging).ScriptBlock
+        $script:SetAclCalledCount = 0
+        try {
+            Set-Item Function:Get-SystemProgramDataRoot -Value { return $squatProgramData }
+            Set-Item Function:Assert-TrustedAncestorChainAboveStaging -Value { param([string]$ParentPath) }
+            Set-Item Function:Invoke-CreateProtectedDirectoryExclusive -Value {
+                param([string]$Path, $DirectorySecurity)
+                # Simulate attacker winning the race and creating an unprotected directory with inherited unprivileged ACL
+                [void](New-Item -ItemType Directory -Path $Path -Force)
+                return $false
+            }
+            function Set-Acl { param($LiteralPath, $AclObject) $script:SetAclCalledCount++ }
+
+            $squatCode = ''
+            try {
+                [void](Ensure-ProtectedStagingDirectory)
+            }
+            catch {
+                if ($_.Exception.Data.Contains('ManagerErrorCode')) {
+                    $squatCode = [string]$_.Exception.Data['ManagerErrorCode']
+                }
+            }
+            if ($squatCode -ne 'UPDATE_UNSAFE_PATH' -or $script:SetAclCalledCount -ne 0) {
+                throw "Ensure-ProtectedStagingDirectory did not reject raced untrusted directory without Set-Acl (code='$squatCode', setAclCalls=$($script:SetAclCalledCount))"
+            }
+        }
+        finally {
+            Remove-Item Function:Set-Acl -ErrorAction SilentlyContinue
+            Set-Item Function:Get-SystemProgramDataRoot -Value $origGetProgData
+            Set-Item Function:Invoke-CreateProtectedDirectoryExclusive -Value $origCreateExcl
+            Set-Item Function:Assert-TrustedAncestorChainAboveStaging -Value $origAssertAnc
+        }
     }
     finally {
         if (Test-Path -LiteralPath $tempRoot) {

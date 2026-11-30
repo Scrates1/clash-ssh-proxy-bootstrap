@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import packageJson from '../package.json'
-import { fetchUpdateStatus, hasManagerSession, runAction } from './api'
+import { fetchUpdateStatus, hasManagerSession, restartManagerHost, runAction, startSelfUpdate } from './api'
 import type { ManagerActionOptions } from './api'
 import {
   ActivityPanel,
@@ -10,7 +10,7 @@ import {
   StatCard,
   UpdateBanner,
 } from './components/Primitives'
-import type { IconName } from './components/Primitives'
+import type { IconName, SelfUpdatePhase } from './components/Primitives'
 import { RemoveTargetDialog } from './components/RemoveTargetDialog'
 import { SettingsPanel } from './components/SettingsPanel'
 import { TargetModal } from './components/TargetModal'
@@ -55,6 +55,8 @@ function App() {
     setBridgeError,
     bridgeStatus,
     markBridgeConnected,
+    beginHostTransition,
+    endHostTransition,
     load,
   } = useManagerSession(demoPreview)
 
@@ -69,6 +71,7 @@ function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>()
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(readUpdatePreferences)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [selfUpdatePhase, setSelfUpdatePhase] = useState<SelfUpdatePhase>('idle')
   const autoCheckedUpdateRef = useRef(false)
   const updateRequestIdRef = useRef(0)
 
@@ -79,6 +82,32 @@ function App() {
       return next
     })
   }
+
+  const effectiveUpdateStatus = useMemo<UpdateStatus | undefined>(() => {
+    if (updateStatus) {
+      if (manager.runtime?.restartRequired && !updateStatus.restartRequired) {
+        return {
+          ...updateStatus,
+          currentVersion: manager.runtime.currentVersion,
+          diskVersion: manager.runtime.diskVersion,
+          restartRequired: true,
+          updateAvailable: false,
+        }
+      }
+      return updateStatus
+    }
+    if (manager.runtime) {
+      return {
+        currentVersion: manager.runtime.currentVersion,
+        diskVersion: manager.runtime.diskVersion,
+        restartRequired: manager.runtime.restartRequired,
+        latestVersion: manager.runtime.diskVersion || manager.runtime.currentVersion,
+        updateAvailable: false,
+        releaseUrl: 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest',
+      }
+    }
+    return undefined
+  }, [updateStatus, manager.runtime])
 
   useEffect(() => {
     if (demoPreview || !updatePrefs.autoCheck || autoCheckedUpdateRef.current || !manager.checkedAt) return
@@ -92,7 +121,7 @@ function App() {
   }, [manager.checkedAt, updatePrefs.autoCheck])
 
   const checkUpdatesNow = async () => {
-    if (checkingUpdate) return
+    if (checkingUpdate || selfUpdatePhase !== 'idle') return
     setCheckingUpdate(true)
     updatePreferences({ skippedVersion: '', snoozedUntil: 0 })
     const reqId = ++updateRequestIdRef.current
@@ -112,9 +141,10 @@ function App() {
     } catch {
       if (reqId === updateRequestIdRef.current) {
         setUpdateStatus((current) => ({
+          ...current,
           currentVersion: current?.currentVersion ?? packageJson.version,
           latestVersion: current?.latestVersion ?? packageJson.version,
-          updateAvailable: false,
+          updateAvailable: current?.updateAvailable ?? false,
           releaseUrl: current?.releaseUrl ?? 'https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest',
           checkFailed: true,
         }))
@@ -124,10 +154,88 @@ function App() {
     }
   }
 
+  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+
+  const handleRestartHost = async (expectedVersion?: string) => {
+    if (actionBusy) return
+    const targetVer = expectedVersion || effectiveUpdateStatus?.diskVersion || ''
+    setActionError(null)
+    beginHostTransition()
+    setSelfUpdatePhase('restarting')
+    try {
+      try {
+        await restartManagerHost()
+      } catch (cause) {
+        if (cause instanceof ManagerActionError && cause.code && !['MANAGER_UNREACHABLE', 'MANAGER_TIMEOUT'].includes(cause.code)) {
+          throw cause
+        }
+      }
+      const deadline = Date.now() + 22000
+      while (Date.now() < deadline) {
+        await sleep(550)
+        try {
+          const status = await fetchUpdateStatus(false, true, 2500)
+          if ((!targetVer || status.currentVersion === targetVer) && !status.restartRequired) {
+            window.location.reload()
+            return
+          }
+        } catch (pollErr) {
+          if (pollErr instanceof ManagerActionError && pollErr.code === 'INVALID_SESSION') {
+            endHostTransition()
+            setSelfUpdatePhase('idle')
+            setBridgeError({ cause: pollErr, fallbackKey: 'Unable to reach the manager bridge.' })
+            return
+          }
+        }
+      }
+      throw new ManagerActionError('Unable to connect to the local manager.', 'MANAGER_UNREACHABLE')
+    } catch (cause) {
+      endHostTransition()
+      setSelfUpdatePhase('idle')
+      setActionError({ cause, fallbackKey: 'The operation failed.' })
+    }
+  }
+
+  const handleApplySelfUpdate = async () => {
+    if (actionBusy || selfUpdatePhase !== 'idle') return
+    if (effectiveUpdateStatus?.restartRequired && effectiveUpdateStatus.diskVersion) {
+      await handleRestartHost(effectiveUpdateStatus.diskVersion)
+      return
+    }
+    setActionError(null)
+    setSelfUpdatePhase('downloading')
+    try {
+      const accepted = await startSelfUpdate(effectiveUpdateStatus?.latestVersion)
+      if (accepted.state === 'ready-to-restart') {
+        await handleRestartHost(accepted.targetVersion || effectiveUpdateStatus?.latestVersion)
+        return
+      }
+      const deadline = Date.now() + 160000
+      while (Date.now() < deadline) {
+        await sleep(650)
+        const polled = await fetchUpdateStatus(false, true, 4000)
+        setUpdateStatus(polled)
+        const job = polled.selfUpdate
+        if (job?.state === 'failed') {
+          throw new ManagerActionError(job.error || 'The operation failed.', job.code || 'UPDATE_FAILED')
+        }
+        if (job?.state === 'ready-to-restart' || polled.restartRequired) {
+          await handleRestartHost(job?.targetVersion || polled.diskVersion || effectiveUpdateStatus?.latestVersion)
+          return
+        }
+      }
+      throw new ManagerActionError('Timed out downloading release package.', 'UPDATE_DOWNLOAD_TIMEOUT')
+    } catch (cause) {
+      endHostTransition()
+      setSelfUpdatePhase('idle')
+      setActionError({ cause, fallbackKey: 'The operation failed.' })
+    }
+  }
+
   const snoozeUpdate = () => updatePreferences({ snoozedUntil: Date.now() + DEFAULT_REMIND_LATER_MS })
   const skipUpdateVersion = () => {
-    if (updateStatus?.latestVersion) {
-      updatePreferences({ skippedVersion: updateStatus.latestVersion, snoozedUntil: 0 })
+    if (effectiveUpdateStatus?.latestVersion) {
+      updatePreferences({ skippedVersion: effectiveUpdateStatus.latestVersion, snoozedUntil: 0 })
     }
   }
   const disableAutoUpdate = () => updatePreferences({ autoCheck: false })
@@ -146,8 +254,9 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [detailsOpen, modalState, removeTarget, actionBusy])
 
-  const showUpdateBanner = shouldShowUpdateBanner(updateStatus, updatePrefs)
-  const showSidebarUpdate = shouldShowSidebarUpdateBadge(updateStatus, updatePrefs)
+  const showUpdateBanner = (shouldShowUpdateBanner(effectiveUpdateStatus, updatePrefs) || selfUpdatePhase !== 'idle') && Boolean(effectiveUpdateStatus)
+  const showSidebarUpdate = shouldShowSidebarUpdateBadge(effectiveUpdateStatus, updatePrefs)
+  const uiBusy = actionBusy || selfUpdatePhase !== 'idle'
 
   const formattedBridgeError = bridgeError
     ? formatManagerError(bridgeError.cause, t(bridgeError.fallbackKey), t)
@@ -288,6 +397,8 @@ function App() {
           addLog('Removed {name}.', 'warning', { name: target.name })
         } else if (command === 'status') {
           addLog('Health check completed.', 'default')
+        } else if (command === 'update-all') {
+          addLog('Synced all target scripts.', 'success')
         }
       } else {
         const result = await runAction(command, target, options)
@@ -402,10 +513,10 @@ function App() {
         <div className="sidebar-footer">
           <span className={`connection-dot ${manager.mode === 'demo' ? 'demo' : bridgeStatus}`} />
           {connectionLabel}
-          <span className="version">v{packageJson.version}</span>
-          {showSidebarUpdate && updateStatus && (
+          <span className="version">v{effectiveUpdateStatus?.currentVersion || packageJson.version}</span>
+          {showSidebarUpdate && effectiveUpdateStatus && (
             <button type="button" className="update-pill" onClick={() => navigate('Settings')}>
-              ↑ v{updateStatus.latestVersion}
+              ↑ v{effectiveUpdateStatus.restartRequired && effectiveUpdateStatus.diskVersion ? effectiveUpdateStatus.diskVersion : effectiveUpdateStatus.latestVersion}
             </button>
           )}
         </div>
@@ -469,9 +580,13 @@ function App() {
                   onDismiss={dismissBanner}
                 />
               )}
-              {showUpdateBanner && updateStatus && (
+              {showUpdateBanner && effectiveUpdateStatus && (
                 <UpdateBanner
-                  update={updateStatus}
+                  update={effectiveUpdateStatus}
+                  phase={selfUpdatePhase}
+                  busy={uiBusy}
+                  onApplyUpdate={() => void handleApplySelfUpdate()}
+                  onRestartHost={() => void handleRestartHost()}
                   onRemindLater={snoozeUpdate}
                   onSkipVersion={skipUpdateVersion}
                   onDisableReminders={disableAutoUpdate}
@@ -580,9 +695,13 @@ function App() {
                   onDismiss={dismissBanner}
                 />
               )}
-              {showUpdateBanner && updateStatus && (
+              {showUpdateBanner && effectiveUpdateStatus && (
                 <UpdateBanner
-                  update={updateStatus}
+                  update={effectiveUpdateStatus}
+                  phase={selfUpdatePhase}
+                  busy={uiBusy}
+                  onApplyUpdate={() => void handleApplySelfUpdate()}
+                  onRestartHost={() => void handleRestartHost()}
                   onRemindLater={snoozeUpdate}
                   onSkipVersion={skipUpdateVersion}
                   onDisableReminders={disableAutoUpdate}
@@ -679,11 +798,17 @@ function App() {
                 />
               )}
               <SettingsPanel
-                update={updateStatus}
+                update={effectiveUpdateStatus}
                 prefs={updatePrefs}
                 checkingUpdate={checkingUpdate}
+                selfUpdatePhase={selfUpdatePhase}
+                actionBusy={actionBusy}
+                targetCount={manager.targets.length}
                 onToggleAutoCheck={toggleAutoUpdate}
                 onCheckNow={() => void checkUpdatesNow()}
+                onApplyUpdate={() => void handleApplySelfUpdate()}
+                onRestartHost={() => void handleRestartHost()}
+                onSyncAllTargets={() => void mutate('update-all')}
               />
             </>
           )}

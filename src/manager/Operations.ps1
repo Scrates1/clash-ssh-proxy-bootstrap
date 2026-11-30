@@ -53,7 +53,9 @@ function Install-Target {
             @{ localProxy = "$($ManagerConfig.proxy.localHost):$($ManagerConfig.proxy.localPort)" })
     }
     if (-not (Test-RemoteConnection $Target)) {
-        throw "SSH key authentication failed for $(Get-SshDestination $Target). Run bootstrap-key first."
+        throw (New-ManagerActionException 'SSH_CONNECT_FAILED' `
+            "Unable to connect to $($Target.name) ($(Get-SshDestination $Target)) with its SSH key. Check that the Linux host is online, or run Configure SSH login / bootstrap-key." `
+            @{ target = $Target.name; destination = (Get-SshDestination $Target) })
     }
     if ($null -eq $PreviousTarget -and (Test-RemoteManagedInstallation $Target)) {
         throw "Linux account $((Get-SshDestination $Target)) already has clash-ssh-proxy integration. Adopt the existing task or uninstall that integration before adding a new target."

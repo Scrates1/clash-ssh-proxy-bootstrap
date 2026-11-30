@@ -52,8 +52,25 @@ export function formatManagerError(cause: unknown, fallback: string, t: Translat
         return t('Timed out while deploying the dedicated SSH key to {destination}. Check SSH connectivity and retry.', cause.details)
       case 'BOOTSTRAP_SSH_FAILED':
         return t('Failed to deploy the dedicated SSH key to {destination}. Check SSH connectivity and server permissions, then retry.', cause.details)
+      case 'SSH_CONNECT_FAILED':
+        return t('Unable to connect to {target} ({destination}) with its SSH key. Check that the Linux host is online, or run Configure SSH login.', cause.details)
       case 'SSH_AUTH_REQUIRED':
         return t('SSH key authentication is not ready yet. Open SSH setup or deploy using an existing authorized key.')
+      case 'UPDATE_BUSY':
+      case 'UPDATE_IN_PROGRESS':
+        return t('Another manager operation or SSH setup window is active. Wait for it to finish and retry.')
+      case 'UPDATE_HASH_MISMATCH':
+        return t('Downloaded release package failed SHA-256 verification and was discarded without changing local files.')
+      case 'UPDATE_DOWNLOAD_TIMEOUT':
+      case 'UPDATE_DOWNLOAD_FAILED':
+        return t('Unable to download the release package from GitHub Releases. Check your network or local Clash proxy and retry.')
+      case 'UPDATE_GIT_DIRTY':
+        return t('This installation is a Git checkout with uncommitted local changes. Commit or clean your working tree before updating.')
+      case 'UPDATE_GIT_DIVERGED':
+        return t('This Git checkout has local commits that cannot be fast-forwarded automatically. Update via Git manually, then click Restart manager.')
+      case 'UPDATE_GIT_UNTRUSTED':
+      case 'UPDATE_NOT_SUPPORTED':
+        return t('Automatic in-place update is unavailable for this installation layout. Download the release ZIP or run git pull manually, then click Restart manager.')
       case 'WHATIF_NOT_SUPPORTED':
       case 'INVALID_COMMAND':
       case 'ORIGIN_REJECTED':

@@ -86,6 +86,16 @@ export function normalizeState(raw: ManagerState): ManagerState {
         message: rawConfigError.message,
       }
     : undefined
+  const rawRuntime = source.runtime && typeof source.runtime === 'object' && !Array.isArray(source.runtime)
+    ? source.runtime as Record<string, unknown>
+    : undefined
+  const runtime = rawRuntime && typeof rawRuntime.currentVersion === 'string' && rawRuntime.currentVersion.trim()
+    ? {
+        currentVersion: rawRuntime.currentVersion.trim(),
+        diskVersion: typeof rawRuntime.diskVersion === 'string' ? rawRuntime.diskVersion.trim() : '',
+        restartRequired: Boolean(rawRuntime.restartRequired),
+      }
+    : undefined
   return {
     mode: source.mode === 'demo' ? 'demo' : 'live',
     configPath: String(source.configPath ?? ''),
@@ -98,6 +108,7 @@ export function normalizeState(raw: ManagerState): ManagerState {
     logs: Array.isArray(source.logs) ? source.logs as LogEntry[] : [],
     checkedAt: String(source.checkedAt ?? ''),
     ...(configError ? { configError } : {}),
+    ...(runtime ? { runtime } : {}),
   }
 }
 

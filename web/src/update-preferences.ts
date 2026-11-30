@@ -45,7 +45,9 @@ export function shouldShowUpdateBanner(
   prefs: UpdatePreferences,
   nowMs = Date.now(),
 ): boolean {
-  if (!update || !update.updateAvailable || !prefs.autoCheck) return false
+  if (!update) return false
+  if (update.restartRequired) return true
+  if (!update.updateAvailable || !prefs.autoCheck) return false
   if (prefs.skippedVersion && prefs.skippedVersion === update.latestVersion) return false
   if (prefs.snoozedUntil > nowMs) return false
   return true
@@ -55,7 +57,9 @@ export function shouldShowSidebarUpdateBadge(
   update: UpdateStatus | undefined,
   prefs: UpdatePreferences,
 ): boolean {
-  if (!update || !update.updateAvailable || !prefs.autoCheck) return false
+  if (!update) return false
+  if (update.restartRequired) return true
+  if (!update.updateAvailable || !prefs.autoCheck) return false
   if (prefs.skippedVersion && prefs.skippedVersion === update.latestVersion) return false
   return true
 }

@@ -15,6 +15,10 @@ $script:StateEpoch = 0
 $script:MutationQueue = New-Object 'System.Collections.Generic.Queue[object]'
 $script:ActiveMutationJob = $null
 $script:ActiveUpdateJobs = New-Object 'System.Collections.Generic.List[object]'
+$script:ActiveSelfUpdateJob = $null
+$script:SelfUpdateStatus = $null
+$script:PendingHostRestart = $false
+$script:PendingHostRestartAtUtc = [DateTime]::MaxValue
 
 function Get-PropertyValue {
     param([AllowNull()]$Object, [string]$Name, $DefaultValue = $null)
@@ -230,6 +234,14 @@ function Build-LiveStatePayload {
         }
     }
 
+    $runningVer = if ($null -ne (Get-Command Resolve-EffectiveRunningVersion -ErrorAction SilentlyContinue)) {
+        Resolve-EffectiveRunningVersion -RepositoryRoot $script:RepositoryRoot
+    } else { '0.0.0' }
+    $diskVer = if ($null -ne (Get-Command Read-ValidDiskManagerVersion -ErrorAction SilentlyContinue)) {
+        Read-ValidDiskManagerVersion -RepositoryRoot $script:RepositoryRoot
+    } else { $runningVer }
+    $restartReq = (-not [string]::IsNullOrWhiteSpace($diskVer)) -and ($diskVer -ne $runningVer)
+
     $state = [ordered]@{
         mode = 'live'
         configPath = $script:Config
@@ -241,6 +253,11 @@ function Build-LiveStatePayload {
         targets = @($targets | ForEach-Object { $_ })
         logs = @($script:LogEntries | ForEach-Object { $_ })
         checkedAt = (Get-Date).ToUniversalTime().ToString('o')
+        runtime = [ordered]@{
+            currentVersion = $runningVer
+            diskVersion = if (-not [string]::IsNullOrWhiteSpace($diskVer)) { $diskVer } else { '' }
+            restartRequired = $restartReq
+        }
     }
     if ($null -ne $ConfigError) {
         $state.configError = $ConfigError
@@ -325,12 +342,18 @@ function Invoke-ApiAction {
     $target = Get-PropertyValue $Body 'target' $null
     $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
     $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
-    if ($command -notin @('status', 'add', 'update', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
+    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
         throw "Unsupported manager action: $command"
     }
     if ($command -eq 'status') {
         Add-WebLog 'Health check requested.'
         return [ordered]@{ ok = $true; message = 'Health check completed.' }
+    }
+    if ($command -eq 'update-all') {
+        $output = Invoke-ManagerCommand 'update-all' @{}
+        $message = if ([string]::IsNullOrWhiteSpace($output)) { 'All targets were updated.' } else { $output }
+        Add-WebLog $message 'success'
+        return [ordered]@{ ok = $true; message = $message }
     }
     if ($null -eq $target) {
         throw "Action '$command' requires a target."
@@ -473,12 +496,15 @@ function Start-UpdateCheckSubprocess {
 
     $commonPath = Join-Path $script:RepositoryRoot 'src/Common.ps1'
     $updateModulePath = Join-Path $script:UiModuleRoot 'UpdateCheck.ps1'
+    $testApiUrl = if ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestUpdateApiUrl)) { [string]$script:TestUpdateApiUrl } else { '' }
     $payload = [ordered]@{
         commonPath = $commonPath
         updateModulePath = $updateModulePath
         configPath = $script:Config
         repoRoot = $script:RepositoryRoot
         force = $Force
+        testApiUrl = $testApiUrl
+        allowLoopbackHttp = ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($testApiUrl))
     }
     $payloadBase64 = [Convert]::ToBase64String($script:Utf8Encoding.GetBytes(($payload | ConvertTo-Json -Depth 4 -Compress)))
     $workerScript = @"
@@ -489,7 +515,18 @@ try { [Console]::OutputEncoding = `$utf8 } catch {}
 `$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payloadBase64')) | ConvertFrom-Json
 . ([string]`$payload.commonPath)
 . ([string]`$payload.updateModulePath)
-`$status = Get-ManagerUpdateStatus -ConfigPath ([string]`$payload.configPath) -RepositoryRoot ([string]`$payload.repoRoot) -Force:([bool]`$payload.force)
+`$invokeParams = @{
+    ConfigPath = [string]`$payload.configPath
+    RepositoryRoot = [string]`$payload.repoRoot
+    Force = [bool]`$payload.force
+}
+if (-not [string]::IsNullOrWhiteSpace([string]`$payload.testApiUrl)) {
+    `$invokeParams['ApiUrl'] = [string]`$payload.testApiUrl
+}
+if ([bool]`$payload.allowLoopbackHttp) {
+    `$invokeParams['AllowLoopbackHttpForTests'] = `$true
+}
+`$status = Get-ManagerUpdateStatus @invokeParams
 ConvertTo-Json -InputObject `$status -Depth 6 -Compress
 "@
     return Start-EncodedPowerShellSubprocess -ScriptSource $workerScript
@@ -501,10 +538,100 @@ function Start-NewActiveStateJob {
     return $worker
 }
 
+function Test-SelfUpdateOrRestartActive {
+    return ($null -ne $script:ActiveSelfUpdateJob) -or [bool]$script:PendingHostRestart
+}
+
+function Test-ActiveSshBootstrapProcesses {
+    foreach ($entry in $script:SshBootstrapProcesses.GetEnumerator()) {
+        $proc = $entry.Value
+        if ($null -ne $proc) {
+            try {
+                if (-not $proc.HasExited) { return $true }
+            }
+            catch {}
+        }
+    }
+    return $false
+}
+
+function Start-SelfUpdateSubprocess {
+    param(
+        [string]$TargetVersion = '',
+        [string]$ApplyingFlagPath = ''
+    )
+
+    $commonPath = Join-Path $script:RepositoryRoot 'src/Common.ps1'
+    $updateModulePath = Join-Path $script:UiModuleRoot 'UpdateCheck.ps1'
+    $selfUpdateModulePath = Join-Path $script:UiModuleRoot 'SelfUpdate.ps1'
+    $runningVer = Resolve-EffectiveRunningVersion -RepositoryRoot $script:RepositoryRoot
+    $testApiUrl = if ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestUpdateApiUrl)) { [string]$script:TestUpdateApiUrl } else { '' }
+    $testStagingRoot = if ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestStagingRoot)) { [string]$script:TestStagingRoot } else { '' }
+
+    $payload = [ordered]@{
+        commonPath = $commonPath
+        updateModulePath = $updateModulePath
+        selfUpdateModulePath = $selfUpdateModulePath
+        configPath = $script:Config
+        repoRoot = $script:RepositoryRoot
+        runningVersion = $runningVer
+        targetVersion = $TargetVersion
+        applyingFlagPath = $ApplyingFlagPath
+        testApiUrl = $testApiUrl
+        testStagingRoot = $testStagingRoot
+        allowLoopbackHttp = ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($testApiUrl))
+    }
+    $payloadBase64 = [Convert]::ToBase64String($script:Utf8Encoding.GetBytes(($payload | ConvertTo-Json -Depth 5 -Compress)))
+    $workerScript = @"
+`$ErrorActionPreference = 'Stop'
+`$utf8 = New-Object System.Text.UTF8Encoding(`$false)
+`$OutputEncoding = `$utf8
+try { [Console]::OutputEncoding = `$utf8 } catch {}
+try {
+    `$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payloadBase64')) | ConvertFrom-Json
+    . ([string]`$payload.commonPath)
+    . ([string]`$payload.updateModulePath)
+    . ([string]`$payload.selfUpdateModulePath)
+    `$invokeParams = @{
+        ConfigPath = [string]`$payload.configPath
+        RepositoryRoot = [string]`$payload.repoRoot
+        RunningVersion = [string]`$payload.runningVersion
+        ExpectedTargetVersion = [string]`$payload.targetVersion
+        ApplyingFlagPath = [string]`$payload.applyingFlagPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]`$payload.testApiUrl)) {
+        `$invokeParams['ApiUrl'] = [string]`$payload.testApiUrl
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]`$payload.testStagingRoot)) {
+        `$invokeParams['StagingRoot'] = [string]`$payload.testStagingRoot
+    }
+    if ([bool]`$payload.allowLoopbackHttp) {
+        `$invokeParams['AllowLoopbackHttpForTests'] = `$true
+    }
+    `$res = Invoke-ManagerSelfUpdate @invokeParams
+    ConvertTo-Json -InputObject `$res -Depth 6 -Compress
+    exit 0
+}
+catch {
+    `$err = `$_.Exception
+    `$code = if (`$err.Data.Contains('ManagerErrorCode')) { [string]`$err.Data['ManagerErrorCode'] } else { 'UPDATE_FAILED' }
+    `$details = if (`$err.Data.Contains('ManagerErrorDetails')) { `$err.Data['ManagerErrorDetails'] } else { @{} }
+    `$out = [ordered]@{ ok = `$false; code = `$code; error = `$err.Message; details = `$details }
+    ConvertTo-Json -InputObject `$out -Depth 6 -Compress
+    exit 1
+}
+"@
+    return Start-EncodedPowerShellSubprocess -ScriptSource $workerScript
+}
+
 function Request-LiveStateAsync {
     param([System.Net.HttpListenerContext]$Context)
 
     $config = Read-WebConfig
+    if (Test-SelfUpdateOrRestartActive) {
+        Write-JsonResponse $Context 200 (Build-LiveStatePayload -Config $config -ConfigError $null -StatusMap @{})
+        return
+    }
     $configError = Get-ManagerConfigValidationState -ConfigPath $script:Config -ManagerPath $script:ManagerPath
     if ($null -ne $configError -or @($config.targets).Count -eq 0 -or -not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) {
         Write-JsonResponse $Context 200 (Build-LiveStatePayload -Config $config -ConfigError $configError -StatusMap @{})
@@ -528,11 +655,13 @@ function Request-UpdateStatusAsync {
     param(
         [System.Net.HttpListenerContext]$Context,
         [bool]$Force,
-        [bool]$SkipNetwork
+        [bool]$SkipNetwork,
+        [bool]$CachedOnly = $false
     )
 
-    if ($SkipNetwork -or (-not $Force -and (Test-ManagerUpdateCacheFresh -ConfigPath $script:Config))) {
-        $fastResult = Get-ManagerUpdateStatus -ConfigPath $script:Config -Force:$Force -SkipNetwork:$SkipNetwork
+    if ($CachedOnly -or $SkipNetwork -or (Test-SelfUpdateOrRestartActive) -or (-not $Force -and (Test-ManagerUpdateCacheFresh -ConfigPath $script:Config))) {
+        $useCachedOnly = $CachedOnly -or (Test-SelfUpdateOrRestartActive)
+        $fastResult = Get-ManagerUpdateStatus -ConfigPath $script:Config -Force:$Force -SkipNetwork:$SkipNetwork -CachedOnly:$useCachedOnly -SelfUpdateState $script:SelfUpdateStatus
         Write-JsonResponse $Context 200 $fastResult
         return
     }
@@ -546,10 +675,110 @@ function Request-UpdateStatusAsync {
         })
     }
     catch {
-        $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+        $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork -SelfUpdateState $script:SelfUpdateStatus
         $fallback.checkFailed = $Force
         Write-JsonResponse $Context 200 $fallback
     }
+}
+
+function Request-SelfUpdateApplyAsync {
+    param(
+        [System.Net.HttpListenerContext]$Context,
+        $Body
+    )
+
+    if ($null -ne $script:ActiveSelfUpdateJob -and $null -ne $script:SelfUpdateStatus) {
+        Write-JsonResponse $Context 202 $script:SelfUpdateStatus
+        return
+    }
+    if ((Test-BridgeMutationsInFlight) -or (Test-ActiveSshBootstrapProcesses)) {
+        Write-JsonResponse $Context 409 ([ordered]@{
+            code = 'UPDATE_BUSY'
+            error = 'Another manager operation or SSH setup window is active. Wait for it to finish before updating.'
+        })
+        return
+    }
+    $cap = Get-RepositoryUpdateCapabilities -RepositoryRoot $script:RepositoryRoot
+    if (-not $cap.CanSelfUpdate) {
+        Write-JsonResponse $Context 400 ([ordered]@{
+            code = 'UPDATE_NOT_SUPPORTED'
+            error = "Automatic self-update is unavailable ($($cap.DisabledReason))."
+            details = @{ reason = [string]$cap.DisabledReason }
+        })
+        return
+    }
+
+    $requestedTarget = ConvertTo-NormalizedReleaseVersion ([string](Get-PropertyValue $Body 'targetVersion' ''))
+    $jobId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    $script:SelfUpdateStatus = [ordered]@{
+        jobId = $jobId
+        state = 'running'
+        stage = 'preparing'
+        targetVersion = if (-not [string]::IsNullOrWhiteSpace($requestedTarget)) { $requestedTarget } else { '' }
+        error = ''
+        code = ''
+    }
+    $script:ActiveSelfUpdateJob = [pscustomobject]@{
+        JobId = $jobId
+        TargetVersion = if (-not [string]::IsNullOrWhiteSpace($requestedTarget)) { $requestedTarget } else { '' }
+        ApplyingFlagPath = (Join-Path ([IO.Path]::GetTempPath()) "clash-selfupdate-applying-$jobId.flag")
+        Worker = $null
+        StartedAt = [Diagnostics.Stopwatch]::StartNew()
+    }
+    Add-WebLog 'Downloading and verifying manager update...'
+    Write-JsonResponse $Context 202 $script:SelfUpdateStatus
+}
+
+function Request-HostRestart {
+    param([System.Net.HttpListenerContext]$Context)
+
+    $diskVer = Read-ValidDiskManagerVersion -RepositoryRoot $script:RepositoryRoot
+    if ([bool]$script:PendingHostRestart) {
+        Write-JsonResponse $Context 200 ([ordered]@{
+            ok = $true
+            restarting = $true
+            targetVersion = if (-not [string]::IsNullOrWhiteSpace($diskVer)) { $diskVer } else { '' }
+        })
+        return
+    }
+    if (($null -ne $script:ActiveMutationJob) -or ($script:MutationQueue.Count -gt 0) -or ($null -ne $script:ActiveSelfUpdateJob) -or (Test-ActiveSshBootstrapProcesses)) {
+        Write-JsonResponse $Context 409 ([ordered]@{
+            code = 'UPDATE_BUSY'
+            error = 'Another manager operation or SSH setup window is active. Wait for it to finish before restarting.'
+        })
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($diskVer)) {
+        Write-JsonResponse $Context 400 ([ordered]@{
+            code = 'UPDATE_PAYLOAD_INVALID'
+            error = 'Cannot restart because VERSION on disk is missing or invalid.'
+        })
+        return
+    }
+    try {
+        Assert-ValidUpdatePayloadRoot -PayloadRoot $script:RepositoryRoot -ExpectedVersion $diskVer
+    }
+    catch {
+        Write-JsonResponse $Context 500 (ConvertTo-ManagerApiError $_.Exception)
+        return
+    }
+
+    $script:PendingHostRestart = $true
+    $script:PendingHostRestartAtUtc = [DateTime]::UtcNow.AddMilliseconds(180)
+    Add-WebLog "Restarting local manager host to load v$diskVer..." 'success'
+    Write-JsonResponse $Context 200 ([ordered]@{
+        ok = $true
+        restarting = $true
+        targetVersion = $diskVer
+    })
+}
+
+function Test-HostRestartReady {
+    return [bool]$script:PendingHostRestart -and
+        ([DateTime]::UtcNow -ge $script:PendingHostRestartAtUtc) -and
+        ($null -eq $script:ActiveMutationJob) -and
+        ($script:MutationQueue.Count -eq 0) -and
+        ($null -eq $script:ActiveSelfUpdateJob)
 }
 
 function Request-ApiActionAsync {
@@ -558,18 +787,37 @@ function Request-ApiActionAsync {
         $Body
     )
 
+    if (Test-SelfUpdateOrRestartActive) {
+        Write-JsonResponse $Context 409 ([ordered]@{
+            code = 'UPDATE_IN_PROGRESS'
+            error = 'Manager update or restart is in progress. Please wait a moment.'
+        })
+        return
+    }
+
     $command = [string](Get-PropertyValue $Body 'command' '')
     $target = Get-PropertyValue $Body 'target' $null
     $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
     $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
 
-    if ($command -notin @('status', 'add', 'update', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
+    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
         Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_COMMAND'; error = "Unsupported manager action: $command" })
         return
     }
     if ($command -eq 'status') {
         Add-WebLog 'Health check requested.'
         Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; message = 'Health check completed.' })
+        return
+    }
+    if ($command -eq 'update-all') {
+        $script:StateEpoch++
+        $script:MutationQueue.Enqueue([pscustomobject]@{
+            Source = 'http'
+            Context = $Context
+            Command = 'update-all'
+            TargetName = ''
+            Parameters = @{}
+        })
         return
     }
     if ($null -eq $target) {
@@ -620,7 +868,7 @@ function Enqueue-TrayTargetAction {
         [string]$TargetName
     )
 
-    if ([string]::IsNullOrWhiteSpace($TargetName)) { return }
+    if ([string]::IsNullOrWhiteSpace($TargetName) -or (Test-SelfUpdateOrRestartActive)) { return }
     $script:StateEpoch++
     $script:MutationQueue.Enqueue([pscustomobject]@{
         Source = 'tray'
@@ -655,7 +903,7 @@ function Start-StartupReconciliationIfNeeded {
 }
 
 function Test-BridgeMutationsInFlight {
-    return ($null -ne $script:ActiveMutationJob) -or ($script:MutationQueue.Count -gt 0)
+    return ($null -ne $script:ActiveMutationJob) -or ($script:MutationQueue.Count -gt 0) -or (Test-SelfUpdateOrRestartActive)
 }
 
 function Read-CompletedWorkerOutput {
@@ -769,7 +1017,7 @@ function Step-AsyncBridgeJobs {
                 try { $proc.Kill() } catch {}
                 [void]$proc.WaitForExit(500)
                 $proc.Dispose()
-                $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+                $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork -SelfUpdateState $script:SelfUpdateStatus
                 $fallback.checkFailed = [bool]$job.Force
                 Write-JsonResponse $job.Context 200 $fallback
             }
@@ -777,12 +1025,119 @@ function Step-AsyncBridgeJobs {
                 $res = Read-CompletedWorkerOutput $job.Worker
                 try {
                     $parsed = $res.Stdout | ConvertFrom-Json
-                    Write-JsonResponse $job.Context 200 $parsed
+                    $assembled = Add-HostRuntimeVersionMetadata -BaseStatus $parsed -RepositoryRoot $script:RepositoryRoot -SelfUpdateState $script:SelfUpdateStatus
+                    Write-JsonResponse $job.Context 200 $assembled
                 }
                 catch {
-                    $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork
+                    $fallback = Get-ManagerUpdateStatus -ConfigPath $script:Config -SkipNetwork -SelfUpdateState $script:SelfUpdateStatus
                     $fallback.checkFailed = [bool]$job.Force
                     Write-JsonResponse $job.Context 200 $fallback
+                }
+            }
+        }
+    }
+
+    if ($null -ne $script:ActiveSelfUpdateJob) {
+        if ($null -eq $script:ActiveSelfUpdateJob.Worker) {
+            if ($null -eq $script:ActiveStateJob -and $script:ActiveUpdateJobs.Count -eq 0) {
+                try {
+                    $script:SelfUpdateStatus.stage = 'downloading'
+                    $script:ActiveSelfUpdateJob.Worker = Start-SelfUpdateSubprocess -TargetVersion $script:ActiveSelfUpdateJob.TargetVersion -ApplyingFlagPath $script:ActiveSelfUpdateJob.ApplyingFlagPath
+                }
+                catch {
+                    $errMsg = $_.Exception.Message
+                    $script:SelfUpdateStatus.state = 'failed'
+                    $script:SelfUpdateStatus.stage = 'failed'
+                    $script:SelfUpdateStatus.code = 'UPDATE_START_FAILED'
+                    $script:SelfUpdateStatus.error = $errMsg
+                    $script:ActiveSelfUpdateJob = $null
+                    Add-WebLog "Update failed to start: $errMsg" 'error'
+                }
+            }
+        }
+        else {
+            $uWorker = $script:ActiveSelfUpdateJob.Worker
+            $uProc = $uWorker.Process
+            $flagPath = [string]$script:ActiveSelfUpdateJob.ApplyingFlagPath
+            $inCommitPhase = (-not [string]::IsNullOrWhiteSpace($flagPath)) -and (Test-Path -LiteralPath $flagPath -PathType Leaf)
+            $canAbortTimedOutWorker = $false
+            $killGuardMutex = $null
+            $killGuardHeld = $false
+            if (-not $uProc.HasExited -and -not $inCommitPhase -and $uWorker.StartedAt.ElapsedMilliseconds -ge 150000) {
+                $killGuardMutex = New-Object System.Threading.Mutex($false, 'Local\ClashSshProxySelfUpdateApply')
+                try {
+                    try { $killGuardHeld = $killGuardMutex.WaitOne(0, $false) }
+                    catch [System.Threading.AbandonedMutexException] { $killGuardHeld = $true }
+                    if ($killGuardHeld) {
+                        $inCommitPhase = (-not [string]::IsNullOrWhiteSpace($flagPath)) -and (Test-Path -LiteralPath $flagPath -PathType Leaf)
+                        if (-not $inCommitPhase) {
+                            $canAbortTimedOutWorker = $true
+                        }
+                    }
+                    else {
+                        $inCommitPhase = $true
+                    }
+                }
+                finally {
+                    if (-not $canAbortTimedOutWorker) {
+                        if ($killGuardHeld) { try { $killGuardMutex.ReleaseMutex() } catch {} }
+                        $killGuardMutex.Dispose()
+                        $killGuardMutex = $null
+                        $killGuardHeld = $false
+                    }
+                }
+            }
+            if ($inCommitPhase -and $script:SelfUpdateStatus.stage -ne 'applying') {
+                $script:SelfUpdateStatus.stage = 'applying'
+            }
+            # Never abort an in-progress local file-commit/rollback transaction at the 150s download deadline.
+            if ($uProc.HasExited -or $canAbortTimedOutWorker) {
+                $script:ActiveSelfUpdateJob = $null
+                try {
+                    if (-not [string]::IsNullOrWhiteSpace($flagPath)) {
+                        Remove-Item -LiteralPath $flagPath -Force -ErrorAction SilentlyContinue
+                    }
+                    if (-not $uProc.HasExited) {
+                        try { $uProc.Kill() } catch {}
+                        [void]$uProc.WaitForExit(1000)
+                        $uProc.Dispose()
+                        $script:SelfUpdateStatus.state = 'failed'
+                        $script:SelfUpdateStatus.stage = 'failed'
+                        $script:SelfUpdateStatus.code = 'UPDATE_DOWNLOAD_TIMEOUT'
+                        $script:SelfUpdateStatus.error = 'Self-update timed out before completion.'
+                        Add-WebLog 'Self-update timed out before completion.' 'error'
+                    }
+                    else {
+                        $uRes = Read-CompletedWorkerOutput $uWorker
+                        $uParsed = $null
+                        if (-not [string]::IsNullOrWhiteSpace($uRes.Stdout)) {
+                            try { $uParsed = $uRes.Stdout | ConvertFrom-Json } catch {}
+                        }
+                        if ($uRes.ExitCode -eq 0 -and $null -ne $uParsed -and [bool](Get-PropertyValue $uParsed 'ok' $false)) {
+                            $appliedVer = [string](Get-PropertyValue $uParsed 'targetVersion' '')
+                            $script:SelfUpdateStatus.state = 'ready-to-restart'
+                            $script:SelfUpdateStatus.stage = 'ready'
+                            $script:SelfUpdateStatus.targetVersion = $appliedVer
+                            $script:SelfUpdateStatus.error = ''
+                            $script:SelfUpdateStatus.code = ''
+                            Add-WebLog "Manager v$appliedVer is installed on disk and ready to restart." 'success'
+                        }
+                        else {
+                            $errCode = if ($null -ne $uParsed) { [string](Get-PropertyValue $uParsed 'code' 'UPDATE_FAILED') } else { 'UPDATE_FAILED' }
+                            $errText = if ($null -ne $uParsed) { [string](Get-PropertyValue $uParsed 'error' $uRes.Stderr) } elseif (-not [string]::IsNullOrWhiteSpace($uRes.Stderr)) { $uRes.Stderr } else { 'Self-update failed.' }
+                            $script:SelfUpdateStatus.state = 'failed'
+                            $script:SelfUpdateStatus.stage = 'failed'
+                            $script:SelfUpdateStatus.code = $errCode
+                            $script:SelfUpdateStatus.error = $errText
+                            Add-WebLog "Manager update failed: $errText" 'error'
+                        }
+                    }
+                }
+                finally {
+                    if ($null -ne $killGuardMutex) {
+                        if ($killGuardHeld) { try { $killGuardMutex.ReleaseMutex() } catch {} }
+                        $killGuardMutex.Dispose()
+                    }
                 }
             }
         }
@@ -822,7 +1177,7 @@ function Step-AsyncBridgeJobs {
                 $timeoutMsg = "Operation '$($item.Command)' timed out."
                 Add-WebLog $timeoutMsg 'error'
                 if ($item.Source -eq 'http' -and $null -ne $item.Context) {
-                    Write-JsonResponse $item.Context 500 ([ordered]@{ code = 'MANAGER_TIMEOUT'; error = $timeoutMsg })
+                    Write-JsonResponse $item.Context 500 ([ordered]@{ code = 'MANAGER_TIMEOUT'; error = $timeoutMsg; details = @{ seconds = 290 } })
                 }
                 elseif ($item.Source -eq 'tray') {
                     Show-ManagerTrayNotification -Message $timeoutMsg -IsError $true
@@ -924,6 +1279,14 @@ function Stop-AllAsyncBridgeJobs {
         try { $job.Context.Response.Abort() } catch {}
     }
     $script:ActiveUpdateJobs.Clear()
+
+    if ($null -ne $script:ActiveSelfUpdateJob) {
+        if ($null -ne $script:ActiveSelfUpdateJob.Worker -and $null -ne $script:ActiveSelfUpdateJob.Worker.Process) {
+            try { if (-not $script:ActiveSelfUpdateJob.Worker.Process.HasExited) { $script:ActiveSelfUpdateJob.Worker.Process.Kill() } } catch {}
+            try { $script:ActiveSelfUpdateJob.Worker.Process.Dispose() } catch {}
+        }
+        $script:ActiveSelfUpdateJob = $null
+    }
 
     if ($null -ne $script:ActiveMutationJob) {
         try { if (-not $script:ActiveMutationJob.Worker.Process.HasExited) { $script:ActiveMutationJob.Worker.Process.Kill() } } catch {}
