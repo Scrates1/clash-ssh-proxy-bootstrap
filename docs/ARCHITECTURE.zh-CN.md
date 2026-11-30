@@ -54,6 +54,7 @@ clash-ssh-proxy-bootstrap/
 │       ├── Bootstrap.ps1          # 提权前唤醒、Medium-IL 降权开浏览器、系统托盘与交互进程跟踪
 │       ├── Bridge.ps1             # 非阻塞异步 CLI 子进程调度、状态请求合并与串行变更队列
 │       ├── Http.ps1               # 静态资源路径防护、Origin/UTF-8 请求体校验、安全响应头与冒烟自检
+│       ├── SelfUpdate.ps1         # SHA-256 归档/可信 Git 自更新引擎、事务回滚与继任宿主交接
 │       └── UpdateCheck.ps1        # GitHub Releases 12 小时缓存更新检测、失败退避与 Clash 代理回退
 ├── linux/
 │   ├── install-linux.sh           # Linux 账号侧校验、首次备份、运行时安装与启动文件原子更新

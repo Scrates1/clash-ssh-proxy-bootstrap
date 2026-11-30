@@ -208,13 +208,17 @@ function Get-UiInstanceMutexName {
 }
 
 function Enter-UiInstanceMutex {
-    param([string]$Name = 'Local\ClashSshProxyManager')
+    param(
+        [string]$Name = 'Local\ClashSshProxyManager',
+        [ValidateRange(0, 60000)]
+        [int]$WaitMilliseconds = 0
+    )
 
     $mutex = New-Object System.Threading.Mutex($false, $Name)
     $acquired = $false
     try {
         try {
-            $acquired = $mutex.WaitOne(0, $false)
+            $acquired = $mutex.WaitOne($WaitMilliseconds, $false)
         }
         catch [System.Threading.AbandonedMutexException] {
             $acquired = $true

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { fetchState, hasActiveManagerRequest, notifyWindowClosed, sendHeartbeat } from './api'
+import { fetchState, hasActiveManagerRequest, isHostTransitionActive, notifyWindowClosed, sendHeartbeat, setHostTransitionActive } from './api'
 import { demoState, emptyState, normalizeState } from './manager-state'
 import type { UiError } from './manager-errors'
 import type { ManagerState } from './types'
@@ -17,14 +17,14 @@ export function useManagerSession(demoPreview: boolean) {
   const refreshRequestedRef = useRef(false)
 
   const load = useCallback(async () => {
-    if (demoPreview) return
+    if (demoPreview || isHostTransitionActive()) return
     refreshRequestedRef.current = false
     const requestId = ++loadRequestRef.current
     setLoading(true)
     setBridgeError(null)
     try {
       const next = normalizeState(await fetchState())
-      if (requestId !== loadRequestRef.current) return
+      if (requestId !== loadRequestRef.current || isHostTransitionActive()) return
       setManager(next)
       disconnectedRef.current = false
       setBridgeStatus('connected')
@@ -33,7 +33,7 @@ export function useManagerSession(demoPreview: boolean) {
         return next.targets.some((target) => target.id === current) ? current : next.targets[0].id
       })
     } catch (cause) {
-      if (requestId !== loadRequestRef.current) return
+      if (requestId !== loadRequestRef.current || isHostTransitionActive()) return
       setBridgeStatus('offline')
       disconnectedRef.current = true
       setBridgeError({ cause, fallbackKey: 'Unable to reach the manager bridge.' })
@@ -67,7 +67,7 @@ export function useManagerSession(demoPreview: boolean) {
           void load()
         }
       } catch (cause) {
-        if (disposed) return
+        if (disposed || isHostTransitionActive()) return
         disconnectedRef.current = true
         setBridgeStatus('offline')
         setBridgeError({ cause, fallbackKey: 'Unable to reach the manager bridge.' })
@@ -100,6 +100,18 @@ export function useManagerSession(demoPreview: boolean) {
     setBridgeError(null)
   }, [])
 
+  const beginHostTransition = useCallback(() => {
+    loadRequestRef.current++
+    setHostTransitionActive(true)
+    setLoading(false)
+    setBridgeError(null)
+    setBridgeStatus('checking')
+  }, [])
+
+  const endHostTransition = useCallback(() => {
+    setHostTransitionActive(false)
+  }, [])
+
   return {
     manager,
     setManager,
@@ -110,6 +122,8 @@ export function useManagerSession(demoPreview: boolean) {
     setBridgeError,
     bridgeStatus,
     markBridgeConnected,
+    beginHostTransition,
+    endHostTransition,
     load,
   }
 }

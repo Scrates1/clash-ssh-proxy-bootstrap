@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 1.4.0 - 2026-11-30
+
+- Add in-app one-click self-update (`POST /api/update/apply` and `src/ui/SelfUpdate.ps1`)
+  with hop-by-hop HTTPS redirect allowlist checks, Clash-proxy-to-direct download
+  fallback, dual SHA-256 verification (`.sha256` manifest plus GitHub Release asset
+  digest), hardened `ZipArchive` entry extraction, exclusive Win32 `CreateDirectoryW`
+  administrator staging under `%ProgramData%\ClashSshProxy\staging`, atomic `VERSION`
+  commit ordering, and owner/DACL-verified startup crash recovery.
+- Support trusted Git fast-forward updates (`git fetch` + `merge --ff-only`) when
+  `git.exe` resides under a protected `Program Files` path, isolating inherited
+  `GIT_*` configuration and rejecting local URL rewrites or custom includes while
+  gracefully falling back to release links and local drift restart otherwise.
+- Detect local version drift between the running tray host and disk `VERSION`, and
+  add zero-UAC seamless host restart (`POST /api/update/restart` with `-HandoffWait`
+  and one-time session token handoff) without interrupting active SSH tunnels or
+  flashing disconnect errors in the UI.
+- Add one-click **Sync all target scripts** (`update-all`) in Settings to refresh
+  remote Linux `proxy-on` / `proxy-off` runtime scripts across all configured hosts
+  directly from the dashboard.
+
 ## 1.3.0 - 2026-11-30
 
 - Decouple the local HTTP bridge into `src/ui/Bridge.ps1` with non-blocking

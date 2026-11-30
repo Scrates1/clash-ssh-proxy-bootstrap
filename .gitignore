@@ -6,6 +6,7 @@ config.json
 *.log
 clash-ssh-proxy-bootstrap-*.zip
 clash-ssh-proxy-bootstrap-*.zip.sha256
+.clash-update-recovery.json
 
 # Credentials must never be committed
 auth.json

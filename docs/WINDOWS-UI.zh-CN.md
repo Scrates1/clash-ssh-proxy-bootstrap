@@ -2,7 +2,7 @@
 
 English version: [Windows Manager UI Guide](WINDOWS-UI.en-US.md)
 
-当前稳定版本：1.3.0。
+当前稳定版本：1.4.0。
 
 ## 打开方式
 

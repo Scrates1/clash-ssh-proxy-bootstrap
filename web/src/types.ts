@@ -14,6 +14,7 @@ export type ManagerCommand =
   | 'status'
   | 'add'
   | 'update'
+  | 'update-all'
   | 'enable'
   | 'disable'
   | 'remove'
@@ -66,6 +67,11 @@ export interface ManagerState {
   logs: LogEntry[]
   checkedAt: string
   configError?: ConfigError
+  runtime?: {
+    currentVersion: string
+    diskVersion: string
+    restartRequired: boolean
+  }
 }
 
 export interface TargetForm {
@@ -80,12 +86,28 @@ export interface TargetForm {
   noProxyExtra: string
 }
 
+export interface SelfUpdateJobStatus {
+  jobId: string
+  state: 'running' | 'ready-to-restart' | 'failed'
+  stage: string
+  targetVersion: string
+  error?: string
+  code?: string
+}
+
 export interface UpdateStatus {
   currentVersion: string
+  diskVersion?: string
+  restartRequired?: boolean
+  diskIsDowngrade?: boolean
   latestVersion: string
   updateAvailable: boolean
   releaseUrl: string
   publishedAt?: string
   checkedAt?: string
   checkFailed?: boolean
+  installKind?: 'archive' | 'git'
+  canSelfUpdate?: boolean
+  selfUpdateDisabledReason?: string
+  selfUpdate?: SelfUpdateJobStatus
 }

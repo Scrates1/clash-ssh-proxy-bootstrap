@@ -237,8 +237,14 @@ export function ErrorBanner({
   )
 }
 
+export type SelfUpdatePhase = 'idle' | 'downloading' | 'restarting'
+
 export interface UpdateBannerProps {
   update: UpdateStatus
+  phase: SelfUpdatePhase
+  busy: boolean
+  onApplyUpdate: () => void
+  onRestartHost: () => void
   onRemindLater: () => void
   onSkipVersion: () => void
   onDisableReminders: () => void
@@ -246,11 +252,74 @@ export interface UpdateBannerProps {
 
 export function UpdateBanner({
   update,
+  phase,
+  busy,
+  onApplyUpdate,
+  onRestartHost,
   onRemindLater,
   onSkipVersion,
   onDisableReminders,
 }: UpdateBannerProps) {
   const { t } = useI18n()
+  const targetVer = update.selfUpdate?.targetVersion || update.diskVersion || update.latestVersion
+
+  if (phase !== 'idle') {
+    return (
+      <div className="update-banner" role="region" aria-label={t('Version & updates')}>
+        <div className="update-banner-main">
+          <div className="update-banner-icon">
+            <Icon name="refresh" size={16} />
+          </div>
+          <div className="update-banner-copy">
+            <strong>
+              {phase === 'downloading'
+                ? t('Downloading and verifying release v{version}…', { version: targetVer })
+                : t('Restarting local manager and reconnecting…')}
+            </strong>
+            <small>{t('Active SSH proxy tunnels stay connected while the manager reloads.')}</small>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (update.restartRequired && update.diskVersion) {
+    return (
+      <div className="update-banner" role="region" aria-label={t('Version & updates')}>
+        <div className="update-banner-main">
+          <div className="update-banner-icon">
+            <Icon name="refresh" size={16} />
+          </div>
+          <div className="update-banner-copy">
+            <strong>
+              {update.diskIsDowngrade
+                ? t('Local files changed to older v{disk} (running v{current})', {
+                    disk: update.diskVersion,
+                    current: update.currentVersion,
+                  })
+                : t('Local files updated to v{disk} (running v{current})', {
+                    disk: update.diskVersion,
+                    current: update.currentVersion,
+                  })}
+            </strong>
+            <small>
+              {update.diskIsDowngrade
+                ? t('Restarting will load the older version currently on disk without stopping active tunnels.')
+                : t('Restart the local manager to load the updated version without stopping active tunnels.')}
+            </small>
+          </div>
+        </div>
+        <div className="update-banner-actions">
+          <button type="button" className="button primary small" onClick={onRestartHost} disabled={busy}>
+            <Icon name="refresh" size={14} />
+            {t('Restart manager')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  const canDirectUpdate = update.canSelfUpdate !== false
   return (
     <div className="update-banner" role="region" aria-label={t('Version & updates')}>
       <div className="update-banner-main">
@@ -267,17 +336,29 @@ export function UpdateBanner({
         </div>
       </div>
       <div className="update-banner-actions">
-        <a className="button primary small" href={update.releaseUrl} target="_blank" rel="noopener noreferrer">
-          {t('View release')}
-          <Icon name="external" size={14} />
-        </a>
-        <button type="button" className="banner-link" onClick={onRemindLater}>
+        {canDirectUpdate ? (
+          <>
+            <button type="button" className="button primary small" onClick={onApplyUpdate} disabled={busy}>
+              <Icon name="refresh" size={14} />
+              {t('Update to v{version}', { version: update.latestVersion })}
+            </button>
+            <a className="banner-link" href={update.releaseUrl} target="_blank" rel="noopener noreferrer">
+              {t('View release')}
+            </a>
+          </>
+        ) : (
+          <a className="button primary small" href={update.releaseUrl} target="_blank" rel="noopener noreferrer">
+            {t('View release')}
+            <Icon name="external" size={14} />
+          </a>
+        )}
+        <button type="button" className="banner-link" onClick={onRemindLater} disabled={busy}>
           {t('Remind later')}
         </button>
-        <button type="button" className="banner-link" onClick={onSkipVersion}>
+        <button type="button" className="banner-link" onClick={onSkipVersion} disabled={busy}>
           {t('Skip v{version}', { version: update.latestVersion })}
         </button>
-        <button type="button" className="banner-link muted" onClick={onDisableReminders}>
+        <button type="button" className="banner-link muted" onClick={onDisableReminders} disabled={busy}>
           {t('Don’t remind again')}
         </button>
       </div>

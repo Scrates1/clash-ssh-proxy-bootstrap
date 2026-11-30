@@ -211,8 +211,14 @@ try {
             { $_ -in @('update-all', 'install-all') } {
                 $managerConfig = Read-ManagerConfig -Path $Config
                 $previousManagerConfig = Copy-ManagerConfig $managerConfig
+                $proxyOverridden = $PSBoundParameters.ContainsKey('LocalProxyHost') -or $PSBoundParameters.ContainsKey('LocalProxyPort')
                 Update-GlobalProxyFromCli $managerConfig
                 Test-ManagerConfig $managerConfig
+                if (@($managerConfig.targets).Count -eq 0) {
+                    if ($proxyOverridden) { Save-ManagerConfig $managerConfig $Config }
+                    Write-CliResult -CommandName $Command -Message 'No configured targets to update.' -Data ([ordered]@{ count = 0 })
+                    break
+                }
                 $completedInstalls = New-Object 'System.Collections.Generic.List[object]'
                 try {
                     foreach ($rawTarget in @($managerConfig.targets)) {

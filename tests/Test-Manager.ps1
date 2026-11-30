@@ -33,6 +33,7 @@ $sharedUiModule = Join-Path $sourceRoot 'ui\Bootstrap.ps1'
 $bridgeUiModule = Join-Path $sourceRoot 'ui\Bridge.ps1'
 $httpUiModule = Join-Path $sourceRoot 'ui\Http.ps1'
 $updateCheckUiModule = Join-Path $sourceRoot 'ui\UpdateCheck.ps1'
+$selfUpdateUiModule = Join-Path $sourceRoot 'ui\SelfUpdate.ps1'
 $hardeningTest = Join-Path $PSScriptRoot 'Test-Hardening.ps1'
 $uiLifecycleTest = Join-Path $PSScriptRoot 'Test-UiLifecycle.ps1'
 $managerModulePaths = @(
@@ -45,7 +46,7 @@ $managerModulePaths = @(
     (Join-Path $managerModuleRoot 'Remote.ps1'),
     (Join-Path $managerModuleRoot 'Operations.ps1')
 )
-$reactModulePaths = @($commonModule, $sharedUiModule, $bridgeUiModule, $httpUiModule, $updateCheckUiModule)
+$reactModulePaths = @($commonModule, $sharedUiModule, $bridgeUiModule, $httpUiModule, $updateCheckUiModule, $selfUpdateUiModule)
 foreach ($sourcePath in @($manager, $reactHost) + $managerModulePaths + $reactModulePaths) {
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
         throw "Expected PowerShell source file is missing: $sourcePath"

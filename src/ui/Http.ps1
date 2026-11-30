@@ -1,7 +1,7 @@
 # Local manager HTTP listener, request validation, static file server, and browser security policy helpers.
 
 $script:UiModuleRoot = $PSScriptRoot
-foreach ($subModule in @('UpdateCheck.ps1', 'Bridge.ps1')) {
+foreach ($subModule in @('UpdateCheck.ps1', 'SelfUpdate.ps1', 'Bridge.ps1')) {
     $subModulePath = Join-Path $script:UiModuleRoot $subModule
     if (Test-Path -LiteralPath $subModulePath -PathType Leaf) {
         . $subModulePath
@@ -245,12 +245,35 @@ function Handle-Request {
             }
             if ($path -eq '/api/update' -and $request.HttpMethod -in @('GET', 'POST')) {
                 $forceUpdate = ($request.HttpMethod -eq 'POST')
+                $cachedOnly = ($request.HttpMethod -eq 'GET') -and ($request.Url.Query -match '(?:^|[?&])cached=1(?:&|$)')
+                $effectiveSkipNetwork = $skipNetwork -and (-not ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestUpdateApiUrl)))
                 if ($Synchronous) {
-                    Write-JsonResponse $Context 200 (Get-ManagerUpdateStatus -ConfigPath $script:Config -Force:$forceUpdate -SkipNetwork:$skipNetwork)
+                    $apiOverride = if ([bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestUpdateApiUrl)) { [string]$script:TestUpdateApiUrl } else { $script:DefaultReleasesApiUrl }
+                    $allowTestHttp = [bool]$script:BrowserTestMode -and -not [string]::IsNullOrWhiteSpace($script:TestUpdateApiUrl)
+                    Write-JsonResponse $Context 200 (Get-ManagerUpdateStatus -ConfigPath $script:Config -Force:$forceUpdate -SkipNetwork:$effectiveSkipNetwork -CachedOnly:$cachedOnly -ApiUrl $apiOverride -SelfUpdateState $script:SelfUpdateStatus -AllowLoopbackHttpForTests:$allowTestHttp)
                 }
                 else {
-                    Request-UpdateStatusAsync -Context $Context -Force $forceUpdate -SkipNetwork $skipNetwork
+                    Request-UpdateStatusAsync -Context $Context -Force $forceUpdate -SkipNetwork $effectiveSkipNetwork -CachedOnly $cachedOnly
                 }
+                return
+            }
+            if ($path -eq '/api/update/apply' -and $request.HttpMethod -eq 'POST') {
+                $applyBody = $null
+                if ($request.ContentLength64 -gt 0) {
+                    $applyBodyText = Get-BodyText $request
+                    if (-not [string]::IsNullOrWhiteSpace($applyBodyText)) {
+                        try { $applyBody = $applyBodyText | ConvertFrom-Json }
+                        catch {
+                            Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_JSON'; error = 'The request body is not valid JSON.' })
+                            return
+                        }
+                    }
+                }
+                Request-SelfUpdateApplyAsync -Context $Context -Body $applyBody
+                return
+            }
+            if ($path -eq '/api/update/restart' -and $request.HttpMethod -eq 'POST') {
+                Request-HostRestart -Context $Context
                 return
             }
             if ($path -eq '/api/heartbeat' -and $request.HttpMethod -eq 'POST') {
@@ -321,7 +344,35 @@ function Invoke-ManagerHttpRequest {
 }
 
 function Start-ManagerHttpListener {
-    param([int]$PreferredPort)
+    param(
+        [int]$PreferredPort,
+        [int]$RetryPreferredCount = 0,
+        [int]$RetryDelayMilliseconds = 100
+    )
+
+    for ($retry = 0; $retry -lt $RetryPreferredCount; $retry++) {
+        $preferredListener = New-Object System.Net.HttpListener
+        try {
+            $preferredListener.Prefixes.Add("http://127.0.0.1:$PreferredPort/")
+            $preferredListener.Start()
+            try {
+                $preferredListener.TimeoutManager.EntityBody = [TimeSpan]::FromSeconds(15)
+                $preferredListener.TimeoutManager.HeaderWait = [TimeSpan]::FromSeconds(15)
+            }
+            catch {}
+            $script:BoundPort = $PreferredPort
+            $script:Listener = $preferredListener
+            return
+        }
+        catch [System.Net.HttpListenerException] {
+            $preferredListener.Close()
+            Start-Sleep -Milliseconds $RetryDelayMilliseconds
+        }
+        catch {
+            $preferredListener.Close()
+            throw
+        }
+    }
 
     for ($candidatePort = $PreferredPort; $candidatePort -le ($PreferredPort + 20); $candidatePort++) {
         $candidateListener = New-Object System.Net.HttpListener

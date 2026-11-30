@@ -1,4 +1,4 @@
-import type { ManagerCommand, ManagerState, TargetForm, UpdateStatus } from './types'
+import type { ManagerCommand, ManagerState, SelfUpdateJobStatus, TargetForm, UpdateStatus } from './types'
 import { consumeBrowserManagerSession } from './session'
 import { ManagerActionError } from './manager-errors'
 
@@ -6,7 +6,14 @@ const sessionToken = consumeBrowserManagerSession()
 
 export const hasManagerSession = Boolean(sessionToken)
 
-const requestTimeout = (path: string) => path === '/api/action' ? 300000 : path === '/api/state' ? 60000 : 15000
+const requestTimeout = (path: string) =>
+  path === '/api/action'
+    ? 300000
+    : path === '/api/state'
+      ? 60000
+      : path === '/api/update/apply'
+        ? 30000
+        : 15000
 
 export interface ManagerActionResponse {
   ok: boolean
@@ -25,12 +32,21 @@ export interface ManagerActionOptions {
 }
 
 let activeManagerRequests = 0
+let hostTransitionActive = false
 
-export function hasActiveManagerRequest(): boolean {
-  return activeManagerRequests > 0
+export function setHostTransitionActive(active: boolean): void {
+  hostTransitionActive = active
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export function isHostTransitionActive(): boolean {
+  return hostTransitionActive
+}
+
+export function hasActiveManagerRequest(): boolean {
+  return activeManagerRequests > 0 || hostTransitionActive
+}
+
+async function request<T>(path: string, init?: RequestInit, timeoutOverrideMs?: number): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('Accept', 'application/json')
   if (sessionToken) {
@@ -40,10 +56,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set('Content-Type', 'application/json; charset=utf-8')
   }
 
-  const tracksBusyHost = path !== '/api/heartbeat' && path !== '/api/update'
+  const tracksBusyHost = !path.startsWith('/api/heartbeat') && !path.startsWith('/api/update')
   if (tracksBusyHost) activeManagerRequests++
   const controller = new AbortController()
-  const timeoutMs = requestTimeout(path)
+  const timeoutMs = timeoutOverrideMs ?? requestTimeout(path)
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
     const response = await fetch(path, { ...init, headers, signal: controller.signal })
@@ -84,8 +100,22 @@ export function sendHeartbeat(): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>('/api/heartbeat', { method: 'POST' })
 }
 
-export function fetchUpdateStatus(force = false): Promise<UpdateStatus> {
-  return request<UpdateStatus>('/api/update', force ? { method: 'POST' } : undefined)
+export function fetchUpdateStatus(force = false, cachedOnly = false, timeoutOverrideMs?: number): Promise<UpdateStatus> {
+  const path = !force && cachedOnly ? '/api/update?cached=1' : '/api/update'
+  return request<UpdateStatus>(path, force ? { method: 'POST' } : undefined, timeoutOverrideMs)
+}
+
+export function startSelfUpdate(targetVersion?: string): Promise<SelfUpdateJobStatus> {
+  return request<SelfUpdateJobStatus>('/api/update/apply', {
+    method: 'POST',
+    body: JSON.stringify({ targetVersion: targetVersion ?? '' }),
+  })
+}
+
+export function restartManagerHost(): Promise<{ ok: boolean; restarting: boolean; targetVersion: string }> {
+  return request<{ ok: boolean; restarting: boolean; targetVersion: string }>('/api/update/restart', {
+    method: 'POST',
+  }, 8000)
 }
 
 export function notifyWindowClosed(): void {
