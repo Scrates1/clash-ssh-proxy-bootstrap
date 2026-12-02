@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Verify release metadata and changelog
@@ -41,8 +41,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -53,6 +53,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: web
         run: npm ci
+      - name: Audit production frontend dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
       - name: Test and build frontend
         working-directory: web
         run: npm run check
@@ -66,6 +69,24 @@ jobs:
           if ($changes) {
             $changes | Write-Host
             throw 'web/dist is not synchronized with web/src.'
+          }
+      - name: Run PSScriptAnalyzer security checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -ErrorAction Stop
+          }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
+          $files = @('proxy-manager.ps1', 'proxy-manager-react-host.ps1') + @(
+            Get-ChildItem -Path src -Recurse -Filter '*.ps1' | ForEach-Object { $_.FullName }
+          )
+          $findings = @(foreach ($file in $files) {
+            Invoke-ScriptAnalyzer -Path $file -Settings .PSScriptAnalyzerSettings.psd1
+          })
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize
+            throw "PSScriptAnalyzer detected $($findings.Count) security/correctness finding(s)."
           }
       - name: Run Windows PowerShell 5.1 manager tests
         shell: powershell
@@ -83,11 +104,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Resolve release metadata and changelog notes
@@ -115,14 +138,18 @@ jobs:
               exit 1
             fi
           done
-          if grep -Eq "^${prefix}/(tests|scripts|\.github|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"; then
+          if grep -Eq "^${prefix}/(tests|scripts|\.github|\.PSScriptAnalyzerSettings\.psd1|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"; then
             echo "Release archive contains excluded development files:" >&2
-            grep -E "^${prefix}/(tests|scripts|\.github|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"
+            grep -E "^${prefix}/(tests|scripts|\.github|\.PSScriptAnalyzerSettings\.psd1|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"
             exit 1
           fi
           sha256sum "${archive}" > "${archive}.sha256"
           sha256sum -c "${archive}.sha256"
           echo "RELEASE_ARCHIVE=${archive}" >> "${GITHUB_ENV}"
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: ${{ env.RELEASE_ARCHIVE }}
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
