@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-02
+
+- Add a global **Start tunnels on Windows sign-in** setting (`settings.autoStart`,
+  enabled by default) in the Settings view and via `proxy-manager.ps1 set-autostart -AutoStart on|off`.
+- Control managed Windows Scheduled Task `AtLogOn` triggers in place without
+  interrupting active tunnels, altering target `enabled` states, or touching
+  unmanaged same-name tasks, with transactional rollback on partial failure.
+- Add trigger drift detection (`AUTOSTART_TRIGGER_DRIFT`) in `doctor -Json`,
+  automatic drift alignment in `reconcile` / `enable` / `update`, and a one-click
+  **Sync triggers** control plus UAC elevation guidance in the Settings panel.
+- Refactor core command handlers out of `proxy-manager.ps1` into
+  `src/manager/Operations.ps1` to keep the CLI entrypoint lean (203 lines) while
+  preserving Windows PowerShell 5.1 and PowerShell 7 compatibility.
+
 ## 1.4.0 - 2026-11-30
 
 - Add in-app one-click self-update (`POST /api/update/apply` and `src/ui/SelfUpdate.ps1`)

@@ -5,7 +5,7 @@
   <h1>Clash SSH Proxy Manager</h1>
   <p><strong>A clean local UI for managing SSH proxy tunnels from Windows to remote Linux hosts through Clash.</strong></p>
   <p>
-    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.4.0/clash-ssh-proxy-bootstrap-1.4.0.zip"><strong>Download v1.4.0 ZIP</strong></a>
+    <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.5.0/clash-ssh-proxy-bootstrap-1.5.0.zip"><strong>Download v1.5.0 ZIP</strong></a>
     ·
     <a href="https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest">Releases</a>
     ·
@@ -49,7 +49,7 @@ one target does not affect the others.
 
 ### 1. Download and launch
 
-1. Download [clash-ssh-proxy-bootstrap-1.4.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.4.0/clash-ssh-proxy-bootstrap-1.4.0.zip) (or browse [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)) and extract it.
+1. Download [clash-ssh-proxy-bootstrap-1.5.0.zip](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/download/v1.5.0/clash-ssh-proxy-bootstrap-1.5.0.zip) (or browse [GitHub Releases](https://github.com/Scrates1/clash-ssh-proxy-bootstrap/releases/latest)) and extract it.
 2. Keep `Open-ProxyManager.vbs`, `web/dist`, and the other files in their original directory layout.
 3. Double-click `Open-ProxyManager.vbs`.
 4. Approve the Windows UAC prompt; the local React UI opens automatically.
