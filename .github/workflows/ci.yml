@@ -38,6 +38,10 @@ jobs:
             echo 'web/dist is not synchronized with web/src. Run npm run build in web/ and commit the result.' >&2
             exit 1
           fi
+      - name: Verify release metadata and release scripts
+        run: |
+          node scripts/verify-release.mjs
+          node --test tests/test-release-scripts.mjs
 
   browser-e2e:
     name: Browser session E2E

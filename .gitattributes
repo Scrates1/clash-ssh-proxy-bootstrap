@@ -29,6 +29,7 @@ web/dist/** text eol=lf
 /.github export-ignore
 /CONTRIBUTING.md export-ignore
 /TODO.md export-ignore
+/scripts export-ignore
 /tests export-ignore
 /web/.gitignore export-ignore
 /web/e2e export-ignore

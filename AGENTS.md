@@ -46,3 +46,4 @@ $prep = .\proxy-manager.ps1 prepare-ssh -Name edge-prod -RemoteHost 203.0.113.10
 - Maintain compatibility with both **Windows PowerShell 5.1** and **PowerShell 7**.
 - Keep `web/dist` synchronized with `web/src` (`cd web && npm run check`).
 - Never commit private RFC 1918 IPv4 addresses, personal usernames, or key material (enforced by `tests/test-privacy.sh`). Use RFC 5737 documentation IPs (`203.0.113.10`, `198.51.100.8`, `192.0.2.17`).
+- **Release discipline**: Never bypass branch protection on `main` or push a `v*` release tag before all 5 required CI checks (including Windows PowerShell 5.1, PowerShell 7, and Edge E2E) pass on a PR. Use `node scripts/prepare-release.mjs <X.Y.Z>` on a `release/v<X.Y.Z>` branch, fill in `CHANGELOG.md`, verify with `node scripts/verify-release.mjs --tag v<X.Y.Z>`, optionally validate on Windows via a `v<X.Y.Z>-rc.1` pre-release tag, merge the PR to `main`, and only then tag `v<X.Y.Z>` on `main`.
