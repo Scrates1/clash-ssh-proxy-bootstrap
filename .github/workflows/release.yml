@@ -14,19 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - name: Verify release version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Verify release metadata and changelog
         run: |
-          version="$(tr -d '[:space:]' < VERSION)"
-          pkg_version="$(node -p "require('./web/package.json').version")"
-          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match VERSION ${version}." >&2
-            exit 1
-          fi
-          if [[ "${pkg_version}" != "${version}" ]]; then
-            echo "web/package.json version ${pkg_version} does not match VERSION ${version}." >&2
-            exit 1
-          fi
+          node scripts/verify-release.mjs --tag "${GITHUB_REF_NAME}"
+          node --test tests/test-release-scripts.mjs
       - name: Check POSIX and Bash shell syntax
         run: |
           for file in linux/runtime/*.sh; do
@@ -46,26 +41,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - name: Verify release version
-        shell: pwsh
-        run: |
-          $version = (Get-Content -Raw -LiteralPath VERSION).Trim()
-          $packageVersion = (Get-Content -Raw -LiteralPath web/package.json | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME does not match VERSION $version."
-          }
-          if ($packageVersion -ne $version) {
-            throw "web/package.json version $packageVersion does not match VERSION $version."
-          }
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Verify release metadata and changelog
+        shell: pwsh
+        run: node scripts/verify-release.mjs --tag "$env:GITHUB_REF_NAME"
       - name: Install frontend dependencies
         working-directory: web
         run: npm ci
+      - name: Audit production frontend dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
       - name: Test and build frontend
         working-directory: web
         run: npm run check
@@ -79,6 +69,24 @@ jobs:
           if ($changes) {
             $changes | Write-Host
             throw 'web/dist is not synchronized with web/src.'
+          }
+      - name: Run PSScriptAnalyzer security checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -ErrorAction Stop
+          }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
+          $files = @('proxy-manager.ps1', 'proxy-manager-react-host.ps1') + @(
+            Get-ChildItem -Path src -Recurse -Filter '*.ps1' | ForEach-Object { $_.FullName }
+          )
+          $findings = @(foreach ($file in $files) {
+            Invoke-ScriptAnalyzer -Path $file -Settings .PSScriptAnalyzerSettings.psd1
+          })
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize
+            throw "PSScriptAnalyzer detected $($findings.Count) security/correctness finding(s)."
           }
       - name: Run Windows PowerShell 5.1 manager tests
         shell: powershell
@@ -96,18 +104,24 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Resolve release metadata and changelog notes
+        run: |
+          node scripts/verify-release.mjs \
+            --tag "${GITHUB_REF_NAME}" \
+            --write-notes "${RUNNER_TEMP}/release-notes.md" \
+            --github-env "${GITHUB_ENV}"
       - name: Create and verify release archive
         run: |
-          version="$(tr -d '[:space:]' < VERSION)"
-          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match VERSION ${version}." >&2
-            exit 1
-          fi
-          prefix="clash-ssh-proxy-bootstrap-${version}"
+          prefix="clash-ssh-proxy-bootstrap-${RELEASE_VERSION}"
           archive="${prefix}.zip"
           git archive --format=zip --prefix="${prefix}/" --output="${archive}" HEAD
           entries="$(unzip -Z1 "${archive}")"
@@ -124,23 +138,54 @@ jobs:
               exit 1
             fi
           done
-          if grep -Eq "^${prefix}/(tests|\.github|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"; then
+          if grep -Eq "^${prefix}/(tests|scripts|\.github|\.PSScriptAnalyzerSettings\.psd1|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"; then
             echo "Release archive contains excluded development files:" >&2
-            grep -E "^${prefix}/(tests|\.github|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}" >&2
+            grep -E "^${prefix}/(tests|scripts|\.github|\.PSScriptAnalyzerSettings\.psd1|web/src|web/e2e|web/package-lock\.json)(/|$)" <<< "${entries}"
             exit 1
           fi
           sha256sum "${archive}" > "${archive}.sha256"
-          {
-            echo "RELEASE_VERSION=${version}"
-            echo "RELEASE_ARCHIVE=${archive}"
-          } >> "${GITHUB_ENV}"
+          sha256sum -c "${archive}.sha256"
+          echo "RELEASE_ARCHIVE=${archive}" >> "${GITHUB_ENV}"
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: ${{ env.RELEASE_ARCHIVE }}
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            "${RELEASE_ARCHIVE}" \
-            "${RELEASE_ARCHIVE}.sha256" \
-            --verify-tag \
-            --generate-notes \
-            --title "Clash SSH Proxy Manager ${RELEASE_VERSION}"
+          args=(
+            "${GITHUB_REF_NAME}"
+            "${RELEASE_ARCHIVE}"
+            "${RELEASE_ARCHIVE}.sha256"
+            --verify-tag
+            --notes-file "${RUNNER_TEMP}/release-notes.md"
+            --title "${RELEASE_TITLE}"
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
+      - name: Verify published GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" --json tagName,isPrerelease,assets | node -e "
+            const fs = require('node:fs');
+            const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const expectedTag = process.env.GITHUB_REF_NAME;
+            const expectedPre = process.env.IS_PRERELEASE === 'true';
+            const expectedZip = process.env.RELEASE_ARCHIVE;
+            const expectedSha = expectedZip + '.sha256';
+            if (data.tagName !== expectedTag) {
+              throw new Error('Unexpected tagName: ' + data.tagName);
+            }
+            if (Boolean(data.isPrerelease) !== expectedPre) {
+              throw new Error('Unexpected isPrerelease: ' + data.isPrerelease);
+            }
+            const names = new Set((data.assets || []).map((a) => a.name));
+            if (!names.has(expectedZip) || !names.has(expectedSha)) {
+              throw new Error('Missing expected release assets: ' + Array.from(names).join(', '));
+            }
+            console.log('Verified published GitHub Release ' + data.tagName + ' (prerelease=' + data.isPrerelease + ').');
+          "

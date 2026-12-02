@@ -27,8 +27,10 @@ web/dist/** text eol=lf
 /.gitattributes export-ignore
 /.gitignore export-ignore
 /.github export-ignore
+/.PSScriptAnalyzerSettings.psd1 export-ignore
 /CONTRIBUTING.md export-ignore
 /TODO.md export-ignore
+/scripts export-ignore
 /tests export-ignore
 /web/.gitignore export-ignore
 /web/e2e export-ignore

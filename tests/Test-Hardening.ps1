@@ -2022,10 +2022,64 @@ Set-StrictMode -Version Latest
                     TaskDis = (New-MockComTask -Description 'Managed by clash-ssh-proxy-bootstrap; target=dis-t; destination=u2@203.0.113.11' -TaskEnabled $false -TaskState 1 -LogonEnabled $true)
                     TaskUnown = (New-MockComTask -Description 'Some third-party task' -TaskEnabled $true -TaskState 3 -LogonEnabled $true -ComHandlerAction)
                 }
+                function Copy-MockComTask {
+                    param($SourceTask)
+                    $clonedActions = New-Object 'System.Collections.Generic.List[object]'
+                    for ($actIdx = 0; $actIdx -lt $SourceTask.Definition.Actions.Items.Count; $actIdx++) {
+                        $act = $SourceTask.Definition.Actions.Items[$actIdx]
+                        $actCopy = [pscustomobject]@{}
+                        foreach ($prop in $act.PSObject.Properties) {
+                            Add-Member -InputObject $actCopy -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force
+                        }
+                        [void]$clonedActions.Add($actCopy)
+                    }
+                    $actionsObj = [pscustomobject]@{ Items = $clonedActions }
+                    Add-Member -InputObject $actionsObj -MemberType ScriptProperty -Name Count -Value { return $this.Items.Count }
+                    Add-Member -InputObject $actionsObj -MemberType ScriptMethod -Name Item -Value { param($i) return $this.Items[$i - 1] }
+
+                    $clonedTriggers = New-Object 'System.Collections.Generic.List[object]'
+                    for ($trigIdx = 0; $trigIdx -lt $SourceTask.Definition.Triggers.Items.Count; $trigIdx++) {
+                        $trig = $SourceTask.Definition.Triggers.Items[$trigIdx]
+                        [void]$clonedTriggers.Add([pscustomobject]@{
+                            Type = [int]$trig.Type
+                            Enabled = [bool]$trig.Enabled
+                            Delay = [string]$trig.Delay
+                            UserId = [string]$trig.UserId
+                        })
+                    }
+                    $triggersObj = [pscustomobject]@{ Items = $clonedTriggers }
+                    Add-Member -InputObject $triggersObj -MemberType ScriptProperty -Name Count -Value { return $this.Items.Count }
+                    Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Item -Value { param($i) return $this.Items[$i - 1] }
+                    Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Create -Value {
+                        param([int]$TriggerType)
+                        $created = [pscustomobject]@{ Type = $TriggerType; Enabled = $true; Delay = ''; UserId = '' }
+                        [void]$this.Items.Add($created)
+                        return $created
+                    }
+                    Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Remove -Value {
+                        param([int]$Index)
+                        $this.Items.RemoveAt($Index - 1)
+                    }
+                    $defObj = [pscustomobject]@{
+                        RegistrationInfo = [pscustomobject]@{ Description = [string]$SourceTask.Definition.RegistrationInfo.Description }
+                        Actions = $actionsObj
+                        Triggers = $triggersObj
+                        Settings = [pscustomobject]@{ Enabled = [bool]$SourceTask.Definition.Settings.Enabled }
+                        Principal = [pscustomobject]@{
+                            LogonType = [int]$SourceTask.Definition.Principal.LogonType
+                            UserId = [string]$SourceTask.Definition.Principal.UserId
+                        }
+                    }
+                    return [pscustomobject]@{
+                        Enabled = [bool]$SourceTask.Enabled
+                        State = [int]$SourceTask.State
+                        Definition = $defObj
+                    }
+                }
                 $script:FailTaskRegisterOn = ''
                 Set-Item Function:Get-RegisteredTaskFast -Value {
                     param([string]$TaskName)
-                    if ($script:MockTasks.ContainsKey($TaskName)) { return $script:MockTasks[$TaskName] }
+                    if ($script:MockTasks.ContainsKey($TaskName)) { return (Copy-MockComTask $script:MockTasks[$TaskName]) }
                     return $null
                 }
                 Set-Item Function:Register-UpdatedTaskDefinitionFast -Value {
@@ -2033,8 +2087,9 @@ Set-StrictMode -Version Latest
                     if ($script:FailTaskRegisterOn -eq $TaskName) {
                         throw "Injected trigger update failure on $TaskName"
                     }
+                    $Definition.Settings.Enabled = $TaskEnabled
                     $script:MockTasks[$TaskName].Enabled = $TaskEnabled
-                    $script:MockTasks[$TaskName].Definition.Settings.Enabled = $TaskEnabled
+                    $script:MockTasks[$TaskName].Definition = $Definition
                 }
 
                 $offRes = (Set-ManagerAutoStart -ConfigPath $multiConfigPath -AutoStart 'off') | ConvertFrom-Json
@@ -2061,7 +2116,8 @@ Set-StrictMode -Version Latest
                 $afterFailCfg = Read-ManagerConfig -Path $multiConfigPath
                 if (-not $rollbackTriggered -or
                     (Get-ManagerAutoStartSetting $afterFailCfg) -ne $false -or
-                    $script:MockTasks['TaskRun'].Definition.Triggers.Items[0].Enabled -ne $false) {
+                    $script:MockTasks['TaskRun'].Definition.Triggers.Items[0].Enabled -ne $false -or
+                    $script:MockTasks['TaskDis'].Definition.Triggers.Items[0].Enabled -ne $false) {
                     throw 'Set-ManagerAutoStart did not roll back modified task triggers and preserve config on failure'
                 }
 

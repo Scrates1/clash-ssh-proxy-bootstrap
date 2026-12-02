@@ -54,7 +54,53 @@ keys, `authorized_keys`, or copied production logs.
 
 ## Releases
 
-A `v<version>` tag must match both `VERSION` and `web/package.json`. The release
-workflow repeats all platform checks, verifies `web/dist`, and publishes a Git
-archive with a SHA-256 checksum. Code signing is intentionally outside this
-repository until a trusted signing identity is configured.
+Never push release commits or `v*` tags directly to `main` before the required
+CI checks pass. Follow this standard release workflow:
+
+1. **Merge all feature PRs into `main` first** and confirm all 5 required CI
+   checks (`React build and tests`, `Browser session E2E`, `Windows PowerShell 5.1`,
+   `PowerShell 7`, and `Linux scripts and privacy`) are green.
+2. **Create a release branch from `main`** and run the release preparation script:
+
+   ```bash
+   git checkout main && git pull
+   git checkout -b release/v1.6.0
+   node scripts/prepare-release.mjs 1.6.0
+   ```
+
+   This updates `VERSION`, `web/package.json`, `web/package-lock.json`,
+   `README.md`, `README.zh-CN.md`, `docs/WINDOWS-UI.en-US.md`,
+   `docs/WINDOWS-UI.zh-CN.md`, inserts a stub in `CHANGELOG.md`, and rebuilds
+   `web/dist` via `npm run check`.
+3. **Fill in `CHANGELOG.md`** under `## 1.6.0 - YYYY-MM-DD` (replacing the
+   placeholder line) and validate all release metadata:
+
+   ```bash
+   node scripts/verify-release.mjs --tag v1.6.0
+   ```
+
+4. **Open a pull request** from `release/v1.6.0` to `main` and wait for all 5
+   required CI checks to pass.
+5. **Optional Windows RC smoke test (recommended for OS / task-scheduler /
+   self-update changes)**: push a pre-release tag `v1.6.0-rc.1` on the green
+   release branch commit. `.github/workflows/release.yml` automatically marks
+   `-rc.N` tags as GitHub **Pre-releases** (ignored by stable in-app update
+   checks) and attaches `clash-ssh-proxy-bootstrap-1.6.0-rc.1.zip` + `.sha256`
+   for real Windows verification (including upgrading from the previous stable
+   release and testing sign-out/sign-in behavior).
+6. **Merge the release PR into `main`**, then create and push the stable tag on
+   the merged `main` commit:
+
+   ```bash
+   git checkout main && git pull
+   git tag -a v1.6.0 -m "Release v1.6.0"
+   git push origin v1.6.0
+   ```
+
+7. **Verify the published release**: `.github/workflows/release.yml` re-runs
+   Linux and Windows validation, verifies `web/dist` and `CHANGELOG.md`, builds
+   a clean Git archive (excluding `tests/`, `scripts/`, `.github/`, and frontend
+   sources), generates and checks `.sha256`, extracts release notes directly from
+   `CHANGELOG.md`, publishes the GitHub Release, and verifies the uploaded assets.
+   Code signing is intentionally outside this repository until a trusted signing
+   identity is configured.
