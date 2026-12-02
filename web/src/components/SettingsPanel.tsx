@@ -12,6 +12,12 @@ export interface SettingsPanelProps {
   selfUpdatePhase: SelfUpdatePhase
   actionBusy: boolean
   targetCount: number
+  autoStart: boolean
+  autoStartDriftedCount: number
+  autoStartSaving: boolean
+  autoStartDisabled: boolean
+  isElevated: boolean
+  onSetAutoStart: (enabled: boolean) => void
   onToggleAutoCheck: () => void
   onCheckNow: () => void
   onApplyUpdate: () => void
@@ -26,6 +32,12 @@ export function SettingsPanel({
   selfUpdatePhase,
   actionBusy,
   targetCount,
+  autoStart,
+  autoStartDriftedCount,
+  autoStartSaving,
+  autoStartDisabled,
+  isElevated,
+  onSetAutoStart,
   onToggleAutoCheck,
   onCheckNow,
   onApplyUpdate,
@@ -62,6 +74,73 @@ export function SettingsPanel({
             <h2>{t('Local configuration')}</h2>
             <p>{t('Configuration and credentials remain on this PC.')}</p>
           </div>
+        </div>
+      </article>
+
+      <article className="settings-card settings-card-wide">
+        <div className="settings-card-copy">
+          <div className="settings-icon">
+            <Icon name="power" size={19} />
+          </div>
+          <div>
+            <span className="eyebrow">{t('STARTUP')}</span>
+            <h2>{t('Start tunnels on Windows sign-in')}</h2>
+            <p>
+              {t('Automatically start enabled background tunnels after you sign in to Windows. Turning this off does not stop tunnels that are already running.')}
+            </p>
+            {autoStartSaving ? (
+              <div className="settings-update-note" role="status">
+                {t('Updating Windows scheduled task triggers…')}
+              </div>
+            ) : !isElevated ? (
+              <div className="settings-update-note warn" role="status">
+                {t('Administrator privileges are required to change startup settings. Reopen the manager with Open-ProxyManager.vbs and approve UAC.')}
+              </div>
+            ) : autoStartDriftedCount > 0 ? (
+              <div className="settings-update-note warn" role="status">
+                <span>
+                  {t('{count} scheduled task(s) have logon triggers out of sync with this setting.', {
+                    count: autoStartDriftedCount,
+                  })}
+                </span>
+              </div>
+            ) : (
+              <div className="settings-update-note" role="status">
+                {autoStart
+                  ? t('Enabled tunnels start silently 15s after Windows sign-in without opening the manager window.')
+                  : t('Tunnels will not start automatically at Windows sign-in. Currently running tunnels stay active.')}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="settings-card-controls">
+          <div className="settings-toggle-group">
+            <button
+              type="button"
+              className={`toggle ${autoStart ? 'is-on' : ''}`}
+              aria-label={t('Start on Windows sign-in')}
+              aria-pressed={autoStart}
+              disabled={autoStartDisabled || !isElevated}
+              onClick={() => onSetAutoStart(!autoStart)}
+            >
+              <span />
+            </button>
+            <span>
+              {t('Start on Windows sign-in')}: {autoStart ? t('On') : t('Off')}
+            </span>
+          </div>
+          {isElevated && autoStartDriftedCount > 0 && (
+            <button
+              type="button"
+              className="button ghost small"
+              disabled={autoStartDisabled}
+              onClick={() => onSetAutoStart(autoStart)}
+            >
+              <Icon name="refresh" size={14} />
+              {t('Sync triggers')}
+            </button>
+          )}
         </div>
       </article>
 

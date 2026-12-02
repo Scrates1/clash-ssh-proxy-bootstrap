@@ -48,11 +48,22 @@ function Add-WebLog {
     }
 }
 
+function Get-WebConfigAutoStart {
+    param([AllowNull()]$Config)
+
+    $settingsObj = Get-PropertyValue $Config 'settings' $null
+    if ($null -eq $settingsObj) { return $true }
+    $rawAutoStart = Get-PropertyValue $settingsObj 'autoStart' $null
+    if ($rawAutoStart -is [bool]) { return [bool]$rawAutoStart }
+    return $true
+}
+
 function Read-WebConfig {
     $fallback = [pscustomobject]@{
         version = 1
         proxy = [pscustomobject]@{ localHost = '127.0.0.1'; localPort = 7897 }
         defaults = [pscustomobject]@{ sshPort = 22; identityFile = '~/.ssh/id_ed25519'; remoteProxyPort = 17897; noProxyExtra = @() }
+        settings = [pscustomobject]@{ autoStart = $true }
         targets = @()
     }
     if ([string]::IsNullOrWhiteSpace($script:Config) -or -not (Test-Path -LiteralPath $script:Config -PathType Leaf)) {
@@ -188,6 +199,9 @@ function Build-LiveStatePayload {
     $localHost = [string](Get-PropertyValue $proxy 'localHost' '127.0.0.1')
     $localPort = [int](Get-PropertyValue $proxy 'localPort' 7897)
     $defaults = Get-PropertyValue $Config 'defaults' ([pscustomobject]@{ sshPort = 22; identityFile = '~/.ssh/id_ed25519'; remoteProxyPort = 17897; noProxyExtra = @() })
+    $autoStartEnabled = Get-WebConfigAutoStart $Config
+    $autoStartDriftedCount = 0
+    $hasTriggerDriftCheck = $null -eq $ConfigError -and ($null -ne (Get-Command Get-UiTaskLogonTriggerSyncState -ErrorAction SilentlyContinue))
 
     $targets = foreach ($rawTarget in @($Config.targets)) {
         $name = [string](Get-PropertyValue $rawTarget 'name' '')
@@ -203,6 +217,12 @@ function Build-LiveStatePayload {
         $identityManaged = [bool](Get-PropertyValue $rawTarget 'identityManaged' $inferredManaged)
         $remoteProxyPort = [int](Get-PropertyValue $rawTarget 'remoteProxyPort' (Get-PropertyValue $defaults 'remoteProxyPort' 17897))
         $status = if ($null -ne $StatusMap -and $StatusMap.ContainsKey($name)) { $StatusMap[$name] } else { $null }
+        if ($hasTriggerDriftCheck) {
+            $syncState = Get-UiTaskLogonTriggerSyncState -TaskName $taskName -TargetName $name -Destination "$userName@$hostName" -DesiredAutoStart $autoStartEnabled
+            if ($syncState -eq 'drifted') {
+                $autoStartDriftedCount++
+            }
+        }
         $defaultTaskState = if ($null -ne (Get-Command Get-UiTaskStateFast -ErrorAction SilentlyContinue)) {
             $fastState = Get-UiTaskStateFast $taskName
             if ($fastState -ne 'Missing') { $fastState } elseif ($enabled) { 'Unknown' } else { 'Disabled' }
@@ -241,6 +261,9 @@ function Build-LiveStatePayload {
         Read-ValidDiskManagerVersion -RepositoryRoot $script:RepositoryRoot
     } else { $runningVer }
     $restartReq = (-not [string]::IsNullOrWhiteSpace($diskVer)) -and ($diskVer -ne $runningVer)
+    $isElevated = if ($null -ne (Get-Command Test-Administrator -ErrorAction SilentlyContinue)) {
+        [bool](Test-Administrator)
+    } else { $false }
 
     $state = [ordered]@{
         mode = 'live'
@@ -250,6 +273,10 @@ function Build-LiveStatePayload {
             port = $localPort
             up = Test-LocalTcpEndpoint -HostName $localHost -Port $localPort -TimeoutMilliseconds 600
         }
+        settings = [ordered]@{
+            autoStart = $autoStartEnabled
+            autoStartDriftedCount = $autoStartDriftedCount
+        }
         targets = @($targets | ForEach-Object { $_ })
         logs = @($script:LogEntries | ForEach-Object { $_ })
         checkedAt = (Get-Date).ToUniversalTime().ToString('o')
@@ -257,6 +284,7 @@ function Build-LiveStatePayload {
             currentVersion = $runningVer
             diskVersion = if (-not [string]::IsNullOrWhiteSpace($diskVer)) { $diskVer } else { '' }
             restartRequired = $restartReq
+            isElevated = $isElevated
         }
     }
     if ($null -ne $ConfigError) {
@@ -342,8 +370,8 @@ function Invoke-ApiAction {
     $target = Get-PropertyValue $Body 'target' $null
     $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
     $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
-    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
-        throw "Unsupported manager action: $command"
+    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key', 'set-autostart')) {
+        throw (New-ManagerActionException 'INVALID_COMMAND' "Unsupported manager action: $command" @{ command = $command })
     }
     if ($command -eq 'status') {
         Add-WebLog 'Health check requested.'
@@ -354,6 +382,19 @@ function Invoke-ApiAction {
         $message = if ([string]::IsNullOrWhiteSpace($output)) { 'All targets were updated.' } else { $output }
         Add-WebLog $message 'success'
         return [ordered]@{ ok = $true; message = $message }
+    }
+    if ($command -eq 'set-autostart') {
+        if ($null -eq $Body -or $null -eq $Body.PSObject.Properties['autoStart'] -or $Body.autoStart -isnot [bool]) {
+            throw (New-ManagerActionException 'INVALID_REQUEST' "Action 'set-autostart' requires a boolean 'autoStart' field." @{})
+        }
+        $autoStartBool = [bool]$Body.autoStart
+        $autoStartArg = if ($autoStartBool) { 'on' } else { 'off' }
+        $result = Invoke-ManagerJson 'set-autostart' @{ AutoStart = $autoStartArg }
+        $resultData = Get-PropertyValue $result 'data' $null
+        $effectiveAutoStart = [bool](Get-PropertyValue $resultData 'autoStart' $autoStartBool)
+        $message = [string](Get-PropertyValue $result 'message' $(if ($effectiveAutoStart) { 'Enabled start on Windows sign-in for background tunnels.' } else { 'Disabled start on Windows sign-in for background tunnels.' }))
+        Add-WebLog $message 'success'
+        return [ordered]@{ ok = $true; message = $message; autoStart = $effectiveAutoStart }
     }
     if ($null -eq $target) {
         throw "Action '$command' requires a target."
@@ -800,7 +841,7 @@ function Request-ApiActionAsync {
     $deleteIdentityFile = [bool](Get-PropertyValue $Body 'deleteIdentityFile' $false)
     $skipRemoteUninstall = [bool](Get-PropertyValue $Body 'skipRemoteUninstall' $false)
 
-    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key')) {
+    if ($command -notin @('status', 'add', 'update', 'update-all', 'enable', 'disable', 'remove', 'prepare-ssh', 'bootstrap-key', 'set-autostart')) {
         Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_COMMAND'; error = "Unsupported manager action: $command" })
         return
     }
@@ -817,6 +858,22 @@ function Request-ApiActionAsync {
             Command = 'update-all'
             TargetName = ''
             Parameters = @{}
+        })
+        return
+    }
+    if ($command -eq 'set-autostart') {
+        if ($null -eq $Body -or $null -eq $Body.PSObject.Properties['autoStart'] -or $Body.autoStart -isnot [bool]) {
+            Write-JsonResponse $Context 400 ([ordered]@{ code = 'INVALID_REQUEST'; error = "Action 'set-autostart' requires a boolean 'autoStart' field." })
+            return
+        }
+        $autoStartArg = if ([bool]$Body.autoStart) { 'on' } else { 'off' }
+        $script:StateEpoch++
+        $script:MutationQueue.Enqueue([pscustomobject]@{
+            Source = 'http'
+            Context = $Context
+            Command = 'set-autostart'
+            TargetName = ''
+            Parameters = @{ AutoStart = $autoStartArg }
         })
         return
     }
@@ -883,6 +940,8 @@ function Start-StartupReconciliationIfNeeded {
     param([switch]$Skip)
 
     if ($Skip -or -not (Test-Path -LiteralPath $script:ManagerPath -PathType Leaf)) { return }
+    $cfg = Read-WebConfig
+    if (-not (Get-WebConfigAutoStart $cfg)) { return }
     $active = Test-ManagerHasActiveTasks -ConfigPath $script:Config
     $needsRecovery = $false
     foreach ($t in @($active.Targets)) {
@@ -1240,6 +1299,21 @@ function Step-AsyncBridgeJobs {
                         message = $msg
                         ready = $true
                         alreadyRunning = $false
+                    })
+                }
+                return
+            }
+
+            if ($item.Command -eq 'set-autostart') {
+                $autoStartData = Get-PropertyValue $parsed 'data' $null
+                $effectiveAutoStart = [bool](Get-PropertyValue $autoStartData 'autoStart' ($item.Parameters.AutoStart -eq 'on'))
+                $autoStartMsg = [string](Get-PropertyValue $parsed 'message' $(if ($effectiveAutoStart) { 'Enabled start on Windows sign-in for background tunnels.' } else { 'Disabled start on Windows sign-in for background tunnels.' }))
+                Add-WebLog $autoStartMsg 'success'
+                if ($item.Source -eq 'http' -and $null -ne $item.Context) {
+                    Write-JsonResponse $item.Context 200 ([ordered]@{
+                        ok = $true
+                        message = $autoStartMsg
+                        autoStart = $effectiveAutoStart
                     })
                 }
                 return

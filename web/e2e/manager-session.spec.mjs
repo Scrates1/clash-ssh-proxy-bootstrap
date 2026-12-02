@@ -576,7 +576,7 @@ for (const language of ['en', 'zh-CN']) {
     await expect(page.locator('.sidebar-footer .update-pill')).toHaveCount(0)
 
     await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
-    await expect(page.locator('.settings-update-note')).toContainText('v99.0.0')
+    await expect(page.locator('.settings-update-note').filter({ hasText: 'v99.0.0' })).toBeVisible()
     await page.getByRole('button', { name: chinese ? '检查更新' : 'Check for updates', exact: true }).click()
     await expect.poll(() => manualChecks).toBe(2)
 
@@ -687,5 +687,104 @@ for (const language of ['en', 'zh-CN']) {
     await page.getByRole('button', { name: chinese ? '同步更新所有目标脚本' : 'Sync all target scripts', exact: true }).click()
     await expect.poll(() => dispatchedActions.length).toBe(1)
     expect(dispatchedActions[0]).toMatchObject({ command: 'update-all' })
+  })
+}
+
+for (const language of ['en', 'zh-CN']) {
+  test(`manages Windows sign-in auto-start toggle, drift sync, and UAC guard in ${language}`, async ({ page }) => {
+    const chinese = language === 'zh-CN'
+    let autoStart = true
+    let autoStartDriftedCount = 0
+    let isElevated = true
+    let failNextAction = false
+    const actions = []
+    let resolvePendingAction
+
+    await page.route('**/api/state', (route) => route.fulfill({
+      json: {
+        mode: 'live',
+        configPath: 'isolated-test-config',
+        localProxy: { host: '127.0.0.1', port: 7897, up: true },
+        settings: { autoStart, autoStartDriftedCount },
+        runtime: { currentVersion: expectedVersion, diskVersion: expectedVersion, restartRequired: false, isElevated },
+        checkedAt: new Date().toISOString(),
+        logs: [],
+        targets: [],
+      },
+    }))
+    await page.route('**/api/action', async (route) => {
+      const body = route.request().postDataJSON()
+      actions.push(body)
+      await new Promise((resolve) => { resolvePendingAction = resolve })
+      if (failNextAction) {
+        failNextAction = false
+        await route.fulfill({ status: 500, json: { error: 'Injected task scheduler failure' } })
+        return
+      }
+      autoStart = Boolean(body.autoStart)
+      autoStartDriftedCount = 0
+      await route.fulfill({ json: { ok: true, autoStart } })
+    })
+
+    const url = new URL(managerUrl)
+    url.searchParams.set('lang', language)
+    await page.goto(url.toString())
+    await expect(page.locator('.mode-pill.live.connected')).toBeVisible()
+
+    await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
+    const toggle = page.getByRole('button', { name: chinese ? '开机自启动' : 'Start on Windows sign-in', exact: true })
+    await expect(toggle).toBeVisible()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect(toggle).toBeEnabled()
+
+    // Click should NOT optimistically flip before backend responds
+    await toggle.click()
+    await expect.poll(() => Boolean(resolvePendingAction)).toBe(true)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect(toggle).toBeDisabled()
+    await expect(page.locator('.settings-update-note').filter({
+      hasText: chinese ? '正在更新计划任务触发器…' : 'Updating Windows scheduled task triggers…',
+    })).toBeVisible()
+
+    resolvePendingAction()
+    resolvePendingAction = undefined
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(toggle).toBeEnabled()
+    expect(actions[0]).toEqual({ command: 'set-autostart', autoStart: false })
+
+    // Failed backend toggle keeps previous state and surfaces an error banner
+    failNextAction = true
+    await toggle.click()
+    await expect.poll(() => Boolean(resolvePendingAction)).toBe(true)
+    resolvePendingAction()
+    resolvePendingAction = undefined
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(toggle).toBeEnabled()
+    await expect(page.locator('.error-banner')).toContainText('Injected task scheduler failure')
+    expect(actions[1]).toEqual({ command: 'set-autostart', autoStart: true })
+
+    // Simulate trigger drift and click Sync triggers
+    autoStartDriftedCount = 2
+    await page.getByRole('button', { name: chinese ? '总览' : 'Overview' }).click()
+    await page.getByRole('button', { name: chinese ? '刷新状态' : 'Refresh status', exact: true }).click()
+    await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
+    const syncBtn = page.getByRole('button', { name: chinese ? '立即同步' : 'Sync triggers', exact: true })
+    await expect(syncBtn).toBeVisible()
+    await syncBtn.click()
+    await expect.poll(() => Boolean(resolvePendingAction)).toBe(true)
+    resolvePendingAction()
+    resolvePendingAction = undefined
+    await expect(syncBtn).toHaveCount(0)
+    expect(actions[2]).toEqual({ command: 'set-autostart', autoStart: false })
+
+    // Simulate non-elevated host
+    isElevated = false
+    await page.getByRole('button', { name: chinese ? '总览' : 'Overview' }).click()
+    await page.getByRole('button', { name: chinese ? '刷新状态' : 'Refresh status', exact: true }).click()
+    await page.locator('.nav-item').filter({ hasText: chinese ? '设置' : 'Settings' }).click()
+    await expect(toggle).toBeDisabled()
+    await expect(page.locator('.settings-update-note.warn').filter({
+      hasText: chinese ? '修改开机自启动需要管理员权限' : 'Administrator privileges are required to change startup settings',
+    })).toBeVisible()
   })
 }

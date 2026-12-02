@@ -45,6 +45,250 @@ function Get-RegisteredTaskStateFast {
     }
 }
 
+function Test-RegisteredTaskHasDefinition {
+    param([AllowNull()]$RegisteredTask)
+
+    if ($null -eq $RegisteredTask) {
+        return $false
+    }
+    if ([Runtime.InteropServices.Marshal]::IsComObject($RegisteredTask)) {
+        return $null -ne $RegisteredTask.Definition
+    }
+    return (Test-ObjectProperty $RegisteredTask 'Definition') -and ($null -ne $RegisteredTask.Definition)
+}
+
+function Get-RegisteredTaskLogonTriggerInfo {
+    param([AllowNull()]$RegisteredTask)
+
+    $empty = [pscustomobject]@{
+        HasLogonTrigger = $false
+        Enabled = $null
+        States = @()
+    }
+    if (-not (Test-RegisteredTaskHasDefinition $RegisteredTask)) {
+        return $empty
+    }
+    $definition = $RegisteredTask.Definition
+    $isComDef = [Runtime.InteropServices.Marshal]::IsComObject($definition)
+    if (-not $isComDef -and (-not (Test-ObjectProperty $definition 'Triggers') -or $null -eq $definition.Triggers)) {
+        return $empty
+    }
+    $triggers = $definition.Triggers
+    if ($null -eq $triggers) {
+        return $empty
+    }
+
+    $states = New-Object 'System.Collections.Generic.List[bool]'
+    $useComIndex = [Runtime.InteropServices.Marshal]::IsComObject($triggers) -or
+        ($null -ne $triggers.PSObject.Methods['Item'])
+    if ($useComIndex) {
+        for ($index = 1; $index -le [int]$triggers.Count; $index++) {
+            $trigger = $triggers.Item($index)
+            if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                [void]$states.Add([bool]$trigger.Enabled)
+            }
+        }
+    }
+    else {
+        foreach ($trigger in @($triggers)) {
+            if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                [void]$states.Add([bool]$trigger.Enabled)
+            }
+        }
+    }
+
+    if ($states.Count -eq 0) {
+        return $empty
+    }
+    $anyEnabled = $false
+    foreach ($stateVal in $states) {
+        if ($stateVal) {
+            $anyEnabled = $true
+            break
+        }
+    }
+    return [pscustomobject]@{
+        HasLogonTrigger = $true
+        Enabled = $anyEnabled
+        States = $states.ToArray()
+    }
+}
+
+function Test-LogonTriggerInfoSynced {
+    param(
+        $TriggerInfo,
+        [bool]$DesiredAutoStart
+    )
+
+    if ($null -eq $TriggerInfo -or -not [bool]$TriggerInfo.HasLogonTrigger) {
+        return $false
+    }
+    foreach ($stateVal in @($TriggerInfo.States)) {
+        if ([bool]$stateVal -ne $DesiredAutoStart) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Register-UpdatedTaskDefinitionFast {
+    param(
+        [string]$TaskName,
+        $Definition,
+        [bool]$TaskEnabled
+    )
+
+    $Definition.Settings.Enabled = $TaskEnabled
+    $logonType = 3
+    if ($null -ne $Definition.Principal -and
+        ([Runtime.InteropServices.Marshal]::IsComObject($Definition.Principal) -or
+        (Test-ObjectProperty $Definition.Principal 'LogonType'))) {
+        $parsedLogonType = [int]$Definition.Principal.LogonType
+        if ($parsedLogonType -gt 0) {
+            $logonType = $parsedLogonType
+        }
+    }
+    $root = Get-TaskSchedulerRootFast
+    # TASK_CREATE_OR_UPDATE = 6; null userId/password preserves Principal.UserId without stopping running instances.
+    [void]$root.RegisterTaskDefinition($TaskName, $Definition, 6, $null, $null, $logonType)
+}
+
+function Sync-RegisteredTaskLogonTrigger {
+    param(
+        [AllowNull()]$RegisteredTask,
+        [string]$TaskName,
+        [bool]$AutoStart
+    )
+
+    if (-not (Test-RegisteredTaskHasDefinition $RegisteredTask)) {
+        return [pscustomobject]@{
+            Changed = $false
+            PreviousStates = @()
+            CreatedTrigger = $false
+        }
+    }
+
+    $info = Get-RegisteredTaskLogonTriggerInfo $RegisteredTask
+    if (Test-LogonTriggerInfoSynced -TriggerInfo $info -DesiredAutoStart $AutoStart) {
+        return [pscustomobject]@{
+            Changed = $false
+            PreviousStates = @($info.States)
+            CreatedTrigger = $false
+        }
+    }
+
+    $wasTaskEnabled = [bool]$RegisteredTask.Enabled
+    $definition = $RegisteredTask.Definition
+    $triggers = $definition.Triggers
+    if ($null -eq $triggers) {
+        return [pscustomobject]@{
+            Changed = $false
+            PreviousStates = @()
+            CreatedTrigger = $false
+        }
+    }
+    $createdTrigger = $false
+
+    if (-not [bool]$info.HasLogonTrigger) {
+        $newTrigger = $triggers.Create(9)
+        $newTrigger.Delay = 'PT15S'
+        $principalUser = ''
+        if ($null -ne $definition.Principal -and
+            ([Runtime.InteropServices.Marshal]::IsComObject($definition.Principal) -or
+            (Test-ObjectProperty $definition.Principal 'UserId'))) {
+            $principalUser = [string]$definition.Principal.UserId
+        }
+        if ([string]::IsNullOrWhiteSpace($principalUser)) {
+            $principalUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        }
+        $newTrigger.UserId = $principalUser
+        $newTrigger.Enabled = $AutoStart
+        $createdTrigger = $true
+    }
+    else {
+        $useComIndex = [Runtime.InteropServices.Marshal]::IsComObject($triggers) -or
+            ($null -ne $triggers.PSObject.Methods['Item'])
+        if ($useComIndex) {
+            for ($index = 1; $index -le [int]$triggers.Count; $index++) {
+                $trigger = $triggers.Item($index)
+                if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                    $trigger.Enabled = $AutoStart
+                }
+            }
+        }
+        else {
+            foreach ($trigger in @($triggers)) {
+                if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                    $trigger.Enabled = $AutoStart
+                }
+            }
+        }
+    }
+
+    Register-UpdatedTaskDefinitionFast -TaskName $TaskName -Definition $definition -TaskEnabled $wasTaskEnabled
+    return [pscustomobject]@{
+        Changed = $true
+        PreviousStates = @($info.States)
+        CreatedTrigger = $createdTrigger
+    }
+}
+
+function Restore-RegisteredTaskLogonTrigger {
+    param(
+        [string]$TaskName,
+        [object[]]$PreviousStates = @(),
+        [switch]$CreatedTrigger
+    )
+
+    $task = Get-RegisteredTaskFast $TaskName
+    if (-not (Test-RegisteredTaskHasDefinition $task)) {
+        return
+    }
+    $wasTaskEnabled = [bool]$task.Enabled
+    $definition = $task.Definition
+    $triggers = $definition.Triggers
+    if ($null -eq $triggers) {
+        return
+    }
+    $useComIndex = [Runtime.InteropServices.Marshal]::IsComObject($triggers) -or
+        ($null -ne $triggers.PSObject.Methods['Item'])
+
+    if ($CreatedTrigger) {
+        if ($useComIndex) {
+            for ($index = [int]$triggers.Count; $index -ge 1; $index--) {
+                $trigger = $triggers.Item($index)
+                if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                    $triggers.Remove($index)
+                    break
+                }
+            }
+        }
+    }
+    else {
+        $stateCursor = 0
+        $prevList = @($PreviousStates)
+        if ($useComIndex) {
+            for ($index = 1; $index -le [int]$triggers.Count; $index++) {
+                $trigger = $triggers.Item($index)
+                if ($null -ne $trigger -and [int]$trigger.Type -eq 9 -and $stateCursor -lt $prevList.Count) {
+                    $trigger.Enabled = [bool]$prevList[$stateCursor]
+                    $stateCursor++
+                }
+            }
+        }
+        else {
+            foreach ($trigger in @($triggers)) {
+                if ($null -ne $trigger -and [int]$trigger.Type -eq 9 -and $stateCursor -lt $prevList.Count) {
+                    $trigger.Enabled = [bool]$prevList[$stateCursor]
+                    $stateCursor++
+                }
+            }
+        }
+    }
+
+    Register-UpdatedTaskDefinitionFast -TaskName $TaskName -Definition $definition -TaskEnabled $wasTaskEnabled
+}
+
 function ConvertTo-VbScriptLiteral {
     param([string]$Value)
     return '"' + $Value.Replace('"', '""') + '"'
@@ -255,9 +499,16 @@ function Test-RegisteredTunnelTaskOwnedByTarget {
     $definition = $RegisteredTask.Definition
     for ($index = 1; $index -le [int]$definition.Actions.Count; $index++) {
         $action = $definition.Actions.Item($index)
-        $actions += [pscustomobject]@{
-            Execute = [string]$action.Path
-            Arguments = [string]$action.Arguments
+        if ($null -eq $action) { continue }
+        try {
+            $actions += [pscustomobject]@{
+                Execute = [string]$action.Path
+                Arguments = [string]$action.Arguments
+            }
+        }
+        catch {
+            # Non-Exec actions (e.g., ComHandler) do not expose Path/Arguments under StrictMode.
+            continue
         }
     }
     $taskView = [pscustomobject]@{
@@ -352,9 +603,16 @@ function Set-TunnelTaskRegistration {
     $taskArgumentLine = ($taskArgumentValues | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join ' '
     $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
+    $autoStartEnabled = Get-ManagerAutoStartSetting $ManagerConfig
     $action = New-ScheduledTaskAction -Execute $wscriptPath -Argument $taskArgumentLine
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
     $trigger.Delay = 'PT15S'
+    if (Test-ObjectProperty $trigger 'Enabled') {
+        $trigger.Enabled = $autoStartEnabled
+    }
+    else {
+        Add-Member -InputObject $trigger -NotePropertyName 'Enabled' -NotePropertyValue $autoStartEnabled -Force
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet `
         -RestartCount 255 `
@@ -511,6 +769,14 @@ function Start-TunnelTask {
         throw "Scheduled task '$($Target.taskName)' is not owned by target '$($Target.name)'. Refusing to start it."
     }
     $wasDisabled = -not [bool]$task.Enabled
+    $desiredAutoStart = Get-ManagerAutoStartSetting $ManagerConfig
+    $triggerSync = Sync-RegisteredTaskLogonTrigger -RegisteredTask $task -TaskName $Target.taskName -AutoStart $desiredAutoStart
+    if ($triggerSync.Changed) {
+        $refreshedTask = Get-RegisteredTaskFast $Target.taskName
+        if ($null -ne $refreshedTask) {
+            $task = $refreshedTask
+        }
+    }
 
     try {
         if ($wasDisabled) {

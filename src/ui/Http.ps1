@@ -320,8 +320,12 @@ function Handle-Request {
             Write-JsonResponse $Context 404 ([ordered]@{ error = 'API endpoint not found.' })
         }
         catch {
-            Add-WebLog $_.Exception.Message 'error'
-            Write-JsonResponse $Context 500 (ConvertTo-ManagerApiError $_.Exception)
+            $errCode = if ($_.Exception.Data.Contains('ManagerErrorCode')) { [string]$_.Exception.Data['ManagerErrorCode'] } else { '' }
+            $statusCode = if ($errCode -in @('INVALID_REQUEST', 'INVALID_COMMAND')) { 400 } else { 500 }
+            if ($statusCode -ge 500) {
+                Add-WebLog $_.Exception.Message 'error'
+            }
+            Write-JsonResponse $Context $statusCode (ConvertTo-ManagerApiError $_.Exception)
         }
         return
     }
@@ -619,6 +623,15 @@ function Invoke-ManagerHttpSmokeTest {
         -Headers $authorizedHeaders
     if ($updateCheck.StatusCode -ne 200 -or $updateCheck.Body -notmatch '"currentVersion"') {
         throw 'React API update-status smoke test failed'
+    }
+
+    $invalidAutoStart = Invoke-ManagerHttpSmokeRequest `
+        -Method POST `
+        -Path '/api/action' `
+        -Headers $authorizedHeaders `
+        -Body '{"command":"set-autostart","autoStart":"yes"}'
+    if ($invalidAutoStart.StatusCode -ne 400 -or $invalidAutoStart.Body -notmatch 'INVALID_REQUEST') {
+        throw 'React API set-autostart validation smoke test failed'
     }
 
     $crossOriginHeaders = @{

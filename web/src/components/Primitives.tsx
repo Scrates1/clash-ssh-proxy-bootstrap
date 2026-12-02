@@ -5,7 +5,7 @@ import type { HealthState, LogEntry, TaskState, UpdateStatus } from '../types'
 export type IconName =
   | 'overview' | 'servers' | 'activity' | 'settings' | 'refresh' | 'plus'
   | 'arrow' | 'chevron' | 'more' | 'edit' | 'trash' | 'key' | 'external'
-  | 'check' | 'warning' | 'terminal' | 'pulse' | 'lock'
+  | 'check' | 'warning' | 'terminal' | 'pulse' | 'lock' | 'power'
 
 export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
@@ -27,6 +27,7 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
     terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>,
     pulse: <path d="M3 12h4l2-5 4 10 2-5h6" />,
     lock: <><rect x="5" y="10" width="14" height="10" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></>,
+    power: <><path d="M12 3v9" /><path d="M18.36 6.64a9 9 0 1 1-12.73 0" /></>,
   }
 
   return (

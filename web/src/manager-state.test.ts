@@ -44,8 +44,47 @@ describe('normalizeState', () => {
     const state = normalizeState({ targets: [null, 'bad', []] } as unknown as ManagerState)
     expect(state.mode).toBe('live')
     expect(state.localProxy).toEqual({ host: '127.0.0.1', port: 7897, up: false })
+    expect(state.settings).toEqual({ autoStart: true, autoStartDriftedCount: 0 })
     expect(state.targets).toEqual([])
     expect(state.configError).toBeUndefined()
+  })
+
+  it('normalizes settings.autoStart, drift count, and runtime.isElevated', () => {
+    const state = normalizeState({
+      mode: 'live',
+      configPath: 'config.json',
+      localProxy: { host: '127.0.0.1', port: 7897, up: true },
+      settings: { autoStart: false, autoStartDriftedCount: 2 },
+      runtime: { currentVersion: '1.4.0', diskVersion: '1.4.0', restartRequired: false, isElevated: false },
+      checkedAt: '2026-09-04T00:00:00Z',
+      logs: [],
+      targets: [],
+    } as unknown as ManagerState)
+    expect(state.settings).toEqual({ autoStart: false, autoStartDriftedCount: 2 })
+    expect(state.runtime).toEqual({
+      currentVersion: '1.4.0',
+      diskVersion: '1.4.0',
+      restartRequired: false,
+      isElevated: false,
+    })
+
+    const malformedSettings = normalizeState({
+      mode: 'live',
+      configPath: 'config.json',
+      localProxy: { host: '127.0.0.1', port: 7897, up: true },
+      settings: { autoStart: 'false', autoStartDriftedCount: -3 },
+      runtime: { isElevated: false },
+      checkedAt: '2026-09-04T00:00:00Z',
+      logs: [],
+      targets: [],
+    } as unknown as ManagerState)
+    expect(malformedSettings.settings).toEqual({ autoStart: true, autoStartDriftedCount: 0 })
+    expect(malformedSettings.runtime).toEqual({
+      currentVersion: '',
+      diskVersion: '',
+      restartRequired: false,
+      isElevated: false,
+    })
   })
 
   it('preserves structured configError when reported by the local host', () => {

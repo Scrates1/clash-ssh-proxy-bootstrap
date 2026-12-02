@@ -28,6 +28,13 @@
         "noProxyExtra": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]+$" } }
       }
     },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoStart": { "type": "boolean", "default": true }
+      }
+    },
     "targets": {
       "type": "array",
       "items": {

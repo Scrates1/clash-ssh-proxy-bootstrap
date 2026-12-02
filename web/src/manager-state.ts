@@ -12,6 +12,7 @@ export const demoState: ManagerState = {
   mode: 'demo',
   configPath: '%LOCALAPPDATA%\\ClashSshProxy\\config.json',
   localProxy: { host: '127.0.0.1', port: 7897, up: true },
+  settings: { autoStart: true, autoStartDriftedCount: 0 },
   checkedAt: new Date().toISOString(),
   targets: [
     {
@@ -41,6 +42,7 @@ export const emptyState: ManagerState = {
   mode: 'live',
   configPath: '—',
   localProxy: { host: '127.0.0.1', port: 7897, up: false },
+  settings: { autoStart: true, autoStartDriftedCount: 0 },
   checkedAt: '',
   targets: [],
   logs: [],
@@ -86,14 +88,28 @@ export function normalizeState(raw: ManagerState): ManagerState {
         message: rawConfigError.message,
       }
     : undefined
+  const rawSettings = source.settings && typeof source.settings === 'object' && !Array.isArray(source.settings)
+    ? source.settings as Record<string, unknown>
+    : undefined
+  const settings = {
+    autoStart: rawSettings && typeof rawSettings.autoStart === 'boolean' ? rawSettings.autoStart : true,
+    autoStartDriftedCount:
+      rawSettings && typeof rawSettings.autoStartDriftedCount === 'number' && Number.isFinite(rawSettings.autoStartDriftedCount) && rawSettings.autoStartDriftedCount > 0
+        ? Math.floor(rawSettings.autoStartDriftedCount)
+        : 0,
+  }
   const rawRuntime = source.runtime && typeof source.runtime === 'object' && !Array.isArray(source.runtime)
     ? source.runtime as Record<string, unknown>
     : undefined
-  const runtime = rawRuntime && typeof rawRuntime.currentVersion === 'string' && rawRuntime.currentVersion.trim()
+  const runtime = rawRuntime && (
+    (typeof rawRuntime.currentVersion === 'string' && rawRuntime.currentVersion.trim()) ||
+    typeof rawRuntime.isElevated === 'boolean'
+  )
     ? {
-        currentVersion: rawRuntime.currentVersion.trim(),
+        currentVersion: typeof rawRuntime.currentVersion === 'string' ? rawRuntime.currentVersion.trim() : '',
         diskVersion: typeof rawRuntime.diskVersion === 'string' ? rawRuntime.diskVersion.trim() : '',
         restartRequired: Boolean(rawRuntime.restartRequired),
+        ...(typeof rawRuntime.isElevated === 'boolean' ? { isElevated: rawRuntime.isElevated } : {}),
       }
     : undefined
   return {
@@ -104,6 +120,7 @@ export function normalizeState(raw: ManagerState): ManagerState {
       port: Number((source.localProxy as Record<string, unknown> | undefined)?.port ?? 7897),
       up: Boolean((source.localProxy as Record<string, unknown> | undefined)?.up),
     },
+    settings,
     targets,
     logs: Array.isArray(source.logs) ? source.logs as LogEntry[] : [],
     checkedAt: String(source.checkedAt ?? ''),

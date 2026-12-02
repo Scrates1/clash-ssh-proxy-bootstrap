@@ -144,6 +144,213 @@ function Write-CliResult {
     Write-Host $Message -ForegroundColor $ForegroundColor
 }
 
+function Invoke-AddTargetCommand {
+    param([string]$ConfigPath)
+
+    $managerConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
+    Assert-GlobalProxyOverrideSafe $managerConfig 0 'add'
+    Update-GlobalProxyFromCli $managerConfig
+    if ($null -ne (Get-ConfigTarget $managerConfig $Name -AllowMissing)) {
+        throw (New-ManagerActionException 'TARGET_ALREADY_EXISTS' "Target '$Name' already exists. Use update instead." @{ name = $Name })
+    }
+    $target = New-TargetFromCli $managerConfig $null
+    $installCompleted = $false
+    try {
+        Install-Target $managerConfig $target $null $null
+        $installCompleted = $true
+        Set-ConfigTarget $managerConfig $target
+        Save-ManagerConfig $managerConfig $ConfigPath
+    }
+    catch {
+        if ($installCompleted) {
+            Undo-CompletedTargetInstall $managerConfig $target $null -RemoveRemoteInstallation
+        }
+        throw
+    }
+    Write-CliResult -CommandName 'add' -Message "Added $($target.name). Configuration saved to $ConfigPath" -Data ([ordered]@{
+        id = $target.id
+        name = $target.name
+        task = $target.taskName
+        identityFile = $target.identityFile
+        identityManaged = [bool]$target.identityManaged
+    })
+}
+
+function Invoke-AdoptTargetCommand {
+    param([string]$ConfigPath)
+
+    Assert-Administrator
+    $managerConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
+    Assert-GlobalProxyOverrideSafe $managerConfig 0 'adopt'
+    Update-GlobalProxyFromCli $managerConfig
+    if ($null -ne (Get-ConfigTarget $managerConfig $Name -AllowMissing)) {
+        throw "Target '$Name' is already managed"
+    }
+    $target = New-TargetFromCli $managerConfig $null
+    Assert-ClientTools
+    Assert-IdentityFile $target
+    $task = Get-ScheduledTask -TaskName $target.taskName -ErrorAction SilentlyContinue
+    if ($null -eq $task) {
+        throw "Scheduled task '$($target.taskName)' does not exist"
+    }
+    if (-not (Test-TunnelTaskOwnedByTarget $task $target)) {
+        throw "Scheduled task '$($target.taskName)' is not recognized as a clash-ssh-proxy-bootstrap task"
+    }
+    $target.enabled = $task.State -ne 'Disabled'
+    if (-not (Test-RemoteConnection $target)) {
+        throw "SSH verification failed for $(Get-SshDestination $target)"
+    }
+    if ($target.enabled -and -not (Test-RemoteProxy $target)) {
+        throw "Remote proxy verification failed for $($target.name)"
+    }
+    Set-ConfigTarget $managerConfig $target
+    Save-ManagerConfig $managerConfig $ConfigPath
+    Write-CliResult -CommandName 'adopt' -Message "Adopted $($target.name). Configuration saved to $ConfigPath" -Data ([ordered]@{
+        id = $target.id
+        name = $target.name
+        task = $target.taskName
+    })
+}
+
+function Invoke-UpdateTargetCommand {
+    param([string]$ConfigPath)
+
+    $managerConfig = Read-ManagerConfig -Path $ConfigPath
+    $previousManagerConfig = Copy-ManagerConfig $managerConfig
+    Assert-GlobalProxyOverrideSafe $managerConfig 1 'update'
+    Update-GlobalProxyFromCli $managerConfig
+    $existing = Get-ConfigTarget $managerConfig $Name
+    $previousTarget = Resolve-ConfiguredTarget $previousManagerConfig (Get-ConfigTarget $previousManagerConfig $Name)
+    $target = New-TargetFromCli $managerConfig $existing
+    $installCompleted = $false
+    try {
+        Install-Target $managerConfig $target $previousManagerConfig $previousTarget
+        $installCompleted = $true
+        Set-ConfigTarget $managerConfig $target
+        Save-ManagerConfig $managerConfig $ConfigPath
+    }
+    catch {
+        if ($installCompleted) {
+            Undo-CompletedTargetInstall $managerConfig $target $previousTarget -PreviousManagerConfig $previousManagerConfig
+        }
+        throw
+    }
+    Write-CliResult -CommandName 'update' -Message "Updated $($target.name)." -Data ([ordered]@{
+        id = $target.id
+        name = $target.name
+        task = $target.taskName
+        identityFile = $target.identityFile
+        identityManaged = [bool]$target.identityManaged
+    })
+}
+
+function Invoke-UpdateAllTargetsCommand {
+    param(
+        [string]$ConfigPath,
+        [string]$CommandName = 'update-all'
+    )
+
+    $managerConfig = Read-ManagerConfig -Path $ConfigPath
+    $previousManagerConfig = Copy-ManagerConfig $managerConfig
+    $proxyOverridden = $script:CliParameters.ContainsKey('LocalProxyHost') -or $script:CliParameters.ContainsKey('LocalProxyPort')
+    Update-GlobalProxyFromCli $managerConfig
+    Test-ManagerConfig $managerConfig
+    if (@($managerConfig.targets).Count -eq 0) {
+        if ($proxyOverridden) { Save-ManagerConfig $managerConfig $ConfigPath }
+        Write-CliResult -CommandName $CommandName -Message 'No configured targets to update.' -Data ([ordered]@{ count = 0 })
+        return
+    }
+    $completedInstalls = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        foreach ($rawTarget in @($managerConfig.targets)) {
+            $target = Resolve-ConfiguredTarget $managerConfig $rawTarget
+            $previousTarget = Resolve-ConfiguredTarget $previousManagerConfig (Get-ConfigTarget $previousManagerConfig $target.name)
+            Install-Target $managerConfig $target $previousManagerConfig $previousTarget
+            [void]$completedInstalls.Add([pscustomobject]@{ Target = $target; PreviousTarget = $previousTarget })
+        }
+        Save-ManagerConfig $managerConfig $ConfigPath
+    }
+    catch {
+        for ($idx = $completedInstalls.Count - 1; $idx -ge 0; $idx--) {
+            $completedInstall = $completedInstalls[$idx]
+            Undo-CompletedTargetInstall $managerConfig $completedInstall.Target $completedInstall.PreviousTarget -PreviousManagerConfig $previousManagerConfig
+        }
+        throw
+    }
+    Write-CliResult -CommandName $CommandName -Message 'All targets were updated.' -Data ([ordered]@{ count = $completedInstalls.Count })
+}
+
+function Set-ManagerAutoStart {
+    param(
+        [string]$ConfigPath,
+        [string]$AutoStart
+    )
+
+    Assert-Administrator
+    if ([string]::IsNullOrWhiteSpace($AutoStart) -or $AutoStart -notin @('on', 'off')) {
+        throw (New-ManagerActionException 'INVALID_REQUEST' "Parameter -AutoStart must be 'on' or 'off'." @{ autoStart = $AutoStart })
+    }
+    $desiredAutoStart = ($AutoStart -eq 'on')
+
+    $managerConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
+    $updatedTasks = New-Object 'System.Collections.Generic.List[string]'
+    $missingTasks = New-Object 'System.Collections.Generic.List[string]'
+    $skippedUnownedTasks = New-Object 'System.Collections.Generic.List[string]'
+    $rollbackEntries = New-Object 'System.Collections.Generic.List[object]'
+
+    try {
+        foreach ($rawTarget in @($managerConfig.targets)) {
+            $target = Resolve-ConfiguredTarget $managerConfig $rawTarget
+            $task = Get-RegisteredTaskFast $target.taskName
+            if ($null -eq $task) {
+                [void]$missingTasks.Add([string]$target.taskName)
+                continue
+            }
+            if (-not (Test-RegisteredTunnelTaskOwnedByTarget $task $target)) {
+                [void]$skippedUnownedTasks.Add([string]$target.taskName)
+                continue
+            }
+            $syncResult = Sync-RegisteredTaskLogonTrigger -RegisteredTask $task -TaskName $target.taskName -AutoStart $desiredAutoStart
+            if ($syncResult.Changed) {
+                [void]$rollbackEntries.Add([pscustomobject]@{
+                    TaskName = [string]$target.taskName
+                    PreviousStates = @($syncResult.PreviousStates)
+                    CreatedTrigger = [bool]$syncResult.CreatedTrigger
+                })
+                [void]$updatedTasks.Add([string]$target.taskName)
+            }
+        }
+
+        Set-ManagerAutoStartSetting -ManagerConfig $managerConfig -Enabled $desiredAutoStart
+        Save-ManagerConfig $managerConfig $ConfigPath
+    }
+    catch {
+        for ($idx = $rollbackEntries.Count - 1; $idx -ge 0; $idx--) {
+            $entry = $rollbackEntries[$idx]
+            try {
+                Restore-RegisteredTaskLogonTrigger `
+                    -TaskName $entry.TaskName `
+                    -PreviousStates $entry.PreviousStates `
+                    -CreatedTrigger:([bool]$entry.CreatedTrigger)
+            }
+            catch {
+                Write-Warning "Unable to roll back logon trigger for task '$($entry.TaskName)': $($_.Exception.Message)"
+            }
+        }
+        throw
+    }
+
+    $statusText = if ($desiredAutoStart) { 'Enabled' } else { 'Disabled' }
+    Write-CliResult -CommandName 'set-autostart' `
+        -Message "$statusText start on Windows sign-in for background tunnels." `
+        -Data ([ordered]@{
+            autoStart = $desiredAutoStart
+            updatedTasks = $updatedTasks.ToArray()
+            missingTasks = $missingTasks.ToArray()
+            skippedUnownedTasks = $skippedUnownedTasks.ToArray()
+        })
+}
+
 function Enable-TargetAccess {
     param(
         [string]$ConfigPath,
@@ -388,21 +595,38 @@ function Invoke-EnabledTargetReconciliation {
     )
 
     $initialConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
-    $targetNames = @($initialConfig.targets | ForEach-Object {
-        Resolve-ConfiguredTarget $initialConfig $_
-    } | Where-Object { [bool]$_.enabled } | ForEach-Object { [string]$_.name })
+    $resolvedTargets = @($initialConfig.targets | ForEach-Object { Resolve-ConfiguredTarget $initialConfig $_ })
+    $targetNames = @($resolvedTargets | Where-Object { [bool]$_.enabled } | ForEach-Object { [string]$_.name })
+    $desiredInitialAutoStart = Get-ManagerAutoStartSetting $initialConfig
+    $driftedDisabledNames = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($disabledTarget in @($resolvedTargets | Where-Object { -not [bool]$_.enabled })) {
+        $probeTask = Get-RegisteredTaskFast $disabledTarget.taskName
+        if ((Test-RegisteredTaskHasDefinition $probeTask) -and
+            (Test-RegisteredTunnelTaskOwnedByTarget $probeTask $disabledTarget)) {
+            $probeInfo = Get-RegisteredTaskLogonTriggerInfo $probeTask
+            if (-not (Test-LogonTriggerInfoSynced -TriggerInfo $probeInfo -DesiredAutoStart $desiredInitialAutoStart)) {
+                [void]$driftedDisabledNames.Add([string]$disabledTarget.name)
+            }
+        }
+    }
 
-    if ($targetNames.Count -eq 0) {
-        Write-CliResult -CommandName 'reconcile' -Message 'No enabled targets need reconciliation.' -Data ([ordered]@{ recovered = @(); count = 0 })
+    if ($targetNames.Count -eq 0 -and $driftedDisabledNames.Count -eq 0) {
+        Write-CliResult -CommandName 'reconcile' -Message 'No enabled targets need reconciliation.' -Data ([ordered]@{
+            recovered = @()
+            syncedTriggers = @()
+            count = 0
+        })
         return
     }
 
-    if (-not (Wait-LocalProxyForReconciliation `
+    if ($targetNames.Count -gt 0 -and -not (Wait-LocalProxyForReconciliation `
         $initialConfig $AttemptLimit $DelayMilliseconds $ConnectTimeoutMilliseconds)) {
         throw "Local proxy did not become ready after $AttemptLimit checks"
     }
 
     $recoveredTargets = New-Object 'System.Collections.Generic.List[string]'
+    $syncedTriggers = New-Object 'System.Collections.Generic.List[string]'
+
     foreach ($targetName in $targetNames) {
         $targetLock = Enter-ConfigMutationLock -Path $ConfigPath
         try {
@@ -421,6 +645,20 @@ function Invoke-EnabledTargetReconciliation {
 
             try {
                 $task = Get-RegisteredTaskFast $target.taskName
+                $desiredAutoStart = Get-ManagerAutoStartSetting $currentConfig
+                if ((Test-RegisteredTaskHasDefinition $task) -and
+                    (Test-RegisteredTunnelTaskOwnedByTarget $task $target)) {
+                    $triggerInfo = Get-RegisteredTaskLogonTriggerInfo $task
+                    if (-not (Test-LogonTriggerInfoSynced -TriggerInfo $triggerInfo -DesiredAutoStart $desiredAutoStart)) {
+                        Assert-Administrator
+                        $syncRes = Sync-RegisteredTaskLogonTrigger -RegisteredTask $task -TaskName $target.taskName -AutoStart $desiredAutoStart
+                        if ($syncRes.Changed) {
+                            [void]$syncedTriggers.Add([string]$target.taskName)
+                            $refreshedTask = Get-RegisteredTaskFast $target.taskName
+                            if ($null -ne $refreshedTask) { $task = $refreshedTask }
+                        }
+                    }
+                }
                 $taskState = Get-RegisteredTaskStateFast $task
                 switch ($taskState) {
                     { $_ -in @('Running', 'Queued') } {
@@ -448,10 +686,45 @@ function Invoke-EnabledTargetReconciliation {
         }
     }
 
+    foreach ($disabledName in $driftedDisabledNames) {
+        $targetLock = Enter-ConfigMutationLock -Path $ConfigPath
+        try {
+            $currentConfig = Read-ManagerConfig -Path $ConfigPath -AllowMissing
+            $rawTarget = Get-ConfigTarget $currentConfig $disabledName -AllowMissing
+            if ($null -eq $rawTarget) { continue }
+            $target = Resolve-ConfiguredTarget $currentConfig $rawTarget
+            $desiredAutoStart = Get-ManagerAutoStartSetting $currentConfig
+            try {
+                $task = Get-RegisteredTaskFast $target.taskName
+                if ((Test-RegisteredTaskHasDefinition $task) -and
+                    (Test-RegisteredTunnelTaskOwnedByTarget $task $target)) {
+                    $triggerInfo = Get-RegisteredTaskLogonTriggerInfo $task
+                    if (-not (Test-LogonTriggerInfoSynced -TriggerInfo $triggerInfo -DesiredAutoStart $desiredAutoStart)) {
+                        Assert-Administrator
+                        $syncRes = Sync-RegisteredTaskLogonTrigger -RegisteredTask $task -TaskName $target.taskName -AutoStart $desiredAutoStart
+                        if ($syncRes.Changed) {
+                            [void]$syncedTriggers.Add([string]$target.taskName)
+                        }
+                    }
+                }
+            }
+            catch {
+                Write-Warning "Unable to sync logon trigger for ${disabledName}: $($_.Exception.Message)"
+            }
+        }
+        finally {
+            Exit-ConfigMutationLock $targetLock
+        }
+    }
+
     if (Test-JsonOutputMode) {
         Write-CliResult -CommandName 'reconcile' `
             -Message "Reconciled $($recoveredTargets.Count) target(s)." `
-            -Data ([ordered]@{ recovered = $recoveredTargets.ToArray(); count = $recoveredTargets.Count })
+            -Data ([ordered]@{
+                recovered = $recoveredTargets.ToArray()
+                syncedTriggers = $syncedTriggers.ToArray()
+                count = $recoveredTargets.Count
+            })
     }
 }
 
@@ -795,6 +1068,12 @@ function Invoke-ManagerDoctor {
         })
     }
 
+    $autoStartSetting = if ($configValid -and $null -ne $managerConfig) {
+        Get-ManagerAutoStartSetting $managerConfig
+    }
+    else {
+        $true
+    }
     $targetReports = New-Object 'System.Collections.Generic.List[object]'
     $referencedIdentityPaths = @{}
     if ($configValid -and $null -ne $managerConfig) {
@@ -812,6 +1091,21 @@ function Invoke-ManagerDoctor {
             $taskState = if ($null -ne $st) { [string]$st.TaskState } else { 'Unknown' }
             $sshState = if ($null -ne $st) { [string]$st.SSH } else { 'FAIL' }
             $proxyState = if ($null -ne $st) { [string]$st.Proxy } else { 'UNKNOWN' }
+            $logonTriggerEnabled = $null
+            $autoStartSynced = $null
+            if ($null -ne $taskObj -and $taskOwned -and (Test-RegisteredTaskHasDefinition $taskObj)) {
+                $triggerInfo = Get-RegisteredTaskLogonTriggerInfo $taskObj
+                $logonTriggerEnabled = $triggerInfo.Enabled
+                $autoStartSynced = Test-LogonTriggerInfoSynced -TriggerInfo $triggerInfo -DesiredAutoStart $autoStartSetting
+                if (-not $autoStartSynced) {
+                    [void]$issues.Add([ordered]@{
+                        severity = 'warning'
+                        code = 'AUTOSTART_TRIGGER_DRIFT'
+                        message = "Scheduled task '$($resolved.taskName)' logon trigger does not match settings.autoStart ($autoStartSetting)."
+                        target = [string]$resolved.name
+                    })
+                }
+            }
             $healthy = if ($resolved.enabled) { $taskState -eq 'Running' -and $sshState -eq 'OK' -and $proxyState -eq 'OK' } else { $proxyState -ne 'LEAK' }
             if (-not $healthy) {
                 [void]$issues.Add([ordered]@{
@@ -842,6 +1136,8 @@ function Invoke-ManagerDoctor {
                 remotePort = [int]$resolved.remoteProxyPort
                 identityManaged = [bool]$resolved.identityManaged
                 healthy = $healthy
+                logonTriggerEnabled = $logonTriggerEnabled
+                autoStartSynced = $autoStartSynced
             })
         }
     }
@@ -902,6 +1198,9 @@ function Invoke-ManagerDoctor {
                 port = $localPort
                 up = $localProxyUp
             }
+            settings = [ordered]@{
+                autoStart = $autoStartSetting
+            }
             targets = $reportTargets
             orphanKeys = $reportOrphanKeys
             issues = $reportIssues
@@ -918,6 +1217,7 @@ function Invoke-ManagerDoctor {
     Write-Host "  Elevated      : $isElevated"
     Write-Host "  Config        : $ConfigPath ($(if ($configValid) { 'VALID' } else { 'INVALID: ' + $configErrorMessage }))"
     Write-Host "  Local proxy   : ${localHost}:${localPort} ($(if ($localProxyUp) { 'UP' } else { 'OFFLINE' }))"
+    Write-Host "  Auto-start    : $(if ($autoStartSetting) { 'Enabled' } else { 'Disabled' })"
     Write-Host "  Targets       : $($targetReports.Count)"
     foreach ($tr in $targetReports) {
         Write-Host "    - $($tr.name) ($($tr.destination)): Task=$($tr.taskState) SSH=$($tr.ssh) Proxy=$($tr.proxy) ManagedKey=$($tr.identityManaged)"
@@ -944,6 +1244,7 @@ Usage:
   .\proxy-manager.ps1 reconcile       [-Config PATH] [-Json]
   .\proxy-manager.ps1 enable          -Name NAME [-Json]
   .\proxy-manager.ps1 disable         -Name NAME [-Json]
+  .\proxy-manager.ps1 set-autostart   -AutoStart on|off [-Config PATH] [-Json]
   .\proxy-manager.ps1 update          -Name NAME [options] [-Json]
   .\proxy-manager.ps1 update-all      [options] [-Json]
   .\proxy-manager.ps1 install-all     [options] [-Json]
@@ -966,6 +1267,8 @@ Important:
   * reconcile waits briefly for Clash, then sequentially recovers enabled targets.
   * status performs end-to-end SSH and proxy verification, optionally for one target.
   * disable marks the target disabled locally; status verifies remote closure separately.
+  * set-autostart enables or disables Windows sign-in logon triggers on managed tunnel
+    tasks without stopping currently running tunnels or modifying target enabled states.
   * remove clears the Windows task, Linux integration, and managed authorized_keys entry.
     -SkipRemoteUninstall removes local state only when a Linux host is permanently offline.
     -DeleteIdentityFile additionally removes the manager-generated private key and .pub file.

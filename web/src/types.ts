@@ -20,6 +20,7 @@ export type ManagerCommand =
   | 'remove'
   | 'prepare-ssh'
   | 'bootstrap-key'
+  | 'set-autostart'
 
 export interface Target {
   id: string
@@ -63,6 +64,10 @@ export interface ManagerState {
     port: number
     up: boolean
   }
+  settings?: {
+    autoStart: boolean
+    autoStartDriftedCount: number
+  }
   targets: Target[]
   logs: LogEntry[]
   checkedAt: string
@@ -71,6 +76,7 @@ export interface ManagerState {
     currentVersion: string
     diskVersion: string
     restartRequired: boolean
+    isElevated?: boolean
   }
 }
 

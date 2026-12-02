@@ -87,6 +87,15 @@ Set-StrictMode -Version Latest
     $candidate = Copy-ManagerConfig $unicodeConfig
     $candidate.defaults.noProxyExtra = 'not-an-array'
     $invalidCases += [pscustomobject]@{ Label = 'string NO_PROXY list'; Config = $candidate }
+    $candidate = Copy-ManagerConfig $unicodeConfig
+    $candidate.settings = 'not-an-object'
+    $invalidCases += [pscustomobject]@{ Label = 'non-object settings'; Config = $candidate }
+    $candidate = Copy-ManagerConfig $unicodeConfig
+    $candidate.settings = [pscustomobject]@{ autoStart = 'yes' }
+    $invalidCases += [pscustomobject]@{ Label = 'string settings.autoStart'; Config = $candidate }
+    $candidate = Copy-ManagerConfig $unicodeConfig
+    $candidate.settings = [pscustomobject]@{ autoStart = $true; unexpected = 1 }
+    $invalidCases += [pscustomobject]@{ Label = 'unknown settings property'; Config = $candidate }
     foreach ($invalidCase in $invalidCases) {
         Assert-ConfigRejected $invalidCase.Config $invalidCase.Label
     }
@@ -790,6 +799,7 @@ Set-StrictMode -Version Latest
     $script:StartShouldFail = $false
     $script:CapturedRestartCount = $null
     $script:CapturedLogonDelay = $null
+    $script:CapturedLogonEnabled = $null
     $functionNames = @(
         'Assert-Administrator', 'Assert-TunnelTaskTransitionAvailable',
         'Get-TunnelSshInvocation', 'Write-TunnelLauncher', 'Stop-TunnelTask',
@@ -833,7 +843,7 @@ Set-StrictMode -Version Latest
         function New-ScheduledTaskAction { param($Execute, $Argument) [pscustomobject]@{} }
         function New-ScheduledTaskTrigger {
             param([switch]$AtLogOn, $User)
-            [pscustomobject]@{ Delay = $null }
+            [pscustomobject]@{ Delay = $null; Enabled = $true }
         }
         function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) [pscustomobject]@{} }
         function New-ScheduledTaskSettingsSet {
@@ -848,6 +858,7 @@ Set-StrictMode -Version Latest
         function New-ScheduledTask {
             param($Action, $Trigger, $Principal, $Settings, $Description)
             $script:CapturedLogonDelay = $Trigger.Delay
+            $script:CapturedLogonEnabled = $Trigger.Enabled
             [pscustomobject]@{}
         }
         function Register-ScheduledTask {
@@ -875,12 +886,20 @@ Set-StrictMode -Version Latest
         $newTarget = $oldTarget.PSObject.Copy()
         $newTarget.taskName = 'NewTask'
         Register-TunnelTask $managerConfig $newTarget $managerConfig $oldTarget
-        if ($script:CapturedRestartCount -ne 255 -or $script:CapturedLogonDelay -ne 'PT15S') {
-            throw 'Tunnel task does not use a schema-safe restart count and fixed logon delay'
+        if ($script:CapturedRestartCount -ne 255 -or $script:CapturedLogonDelay -ne 'PT15S' -or $script:CapturedLogonEnabled -ne $true) {
+            throw 'Tunnel task does not use a schema-safe restart count, fixed logon delay, and default autoStart=true'
         }
         $expectedOrder = @('stop:OldTask', 'remove:OldTask', 'write:NewTask', 'register:NewTask', 'start:NewTask')
         if (($script:LifecycleEvents -join '|') -ne ($expectedOrder -join '|')) {
             throw "Task rename did not migrate in order: $($script:LifecycleEvents -join '|')"
+        }
+
+        $autoStartOffConfig = Copy-ManagerConfig $managerConfig
+        Set-ManagerAutoStartSetting -ManagerConfig $autoStartOffConfig -Enabled $false
+        $script:CapturedLogonEnabled = $null
+        Register-TunnelTask $autoStartOffConfig $newTarget $autoStartOffConfig $newTarget
+        if ($script:CapturedLogonEnabled -ne $false -or $script:CapturedLogonDelay -ne 'PT15S') {
+            throw 'Tunnel task registration did not respect settings.autoStart=false'
         }
 
         $script:LifecycleEvents.Clear()
@@ -1204,8 +1223,9 @@ Set-StrictMode -Version Latest
             throw "validate-config -Json returned unexpected payload: $validateJson"
         }
         $validDoctor = (& $ManagerPath doctor -Config $validConfigPath -Json) | ConvertFrom-Json
-        if (-not $validDoctor.data.config.valid -or @($validDoctor.data.orphanKeys).Count -ne 1) {
-            throw 'doctor -Json did not report orphan managed keys accurately'
+        if (-not $validDoctor.data.config.valid -or @($validDoctor.data.orphanKeys).Count -ne 1 -or
+            $validDoctor.data.settings.autoStart -ne $true) {
+            throw 'doctor -Json did not report orphan managed keys or default settings.autoStart accurately'
         }
         $validConfigErr = Get-ManagerConfigValidationState -ConfigPath $validConfigPath -ManagerPath $ManagerPath
         if ($null -ne $validConfigErr) {
@@ -1311,6 +1331,19 @@ Set-StrictMode -Version Latest
         $whatIfParsed = $whatIfRaw | ConvertFrom-Json
         if ($whatIfExit -ne 1 -or $whatIfParsed.ok -ne $false -or $whatIfParsed.code -ne 'WHATIF_NOT_SUPPORTED') {
             throw "Expected exit 1 and WHATIF_NOT_SUPPORTED JSON error for enable -WhatIf, got exit=$whatIfExit body=$whatIfRaw"
+        }
+
+        $savedExitBeforeAutoStartWhatIf = if (Test-Path Variable:\LASTEXITCODE) { $global:LASTEXITCODE } else { 0 }
+        try {
+            $autoStartWhatIfRaw = & $ManagerPath set-autostart -AutoStart off -Config $validConfigPath -WhatIf -Json
+            $autoStartWhatIfExit = $LASTEXITCODE
+        }
+        finally {
+            $global:LASTEXITCODE = $savedExitBeforeAutoStartWhatIf
+        }
+        $autoStartWhatIfParsed = $autoStartWhatIfRaw | ConvertFrom-Json
+        if ($autoStartWhatIfExit -ne 1 -or $autoStartWhatIfParsed.ok -ne $false -or $autoStartWhatIfParsed.code -ne 'WHATIF_NOT_SUPPORTED') {
+            throw "Expected exit 1 and WHATIF_NOT_SUPPORTED JSON error for set-autostart -WhatIf, got exit=$autoStartWhatIfExit body=$autoStartWhatIfRaw"
         }
 
         # Verify trusted executable check rejects user-writable temp paths and Windows\tracing, and accepts System32 binaries.
@@ -1877,6 +1910,294 @@ Set-StrictMode -Version Latest
             Set-Item Function:Get-SystemProgramDataRoot -Value $origGetProgData
             Set-Item Function:Invoke-CreateProtectedDirectoryExclusive -Value $origCreateExcl
             Set-Item Function:Assert-TrustedAncestorChainAboveStaging -Value $origAssertAnc
+        }
+
+        # 4) Verify set-autostart semantics, trigger rollback, doctor drift warning, bridge validation, and startup reconcile guard.
+        & {
+            . $ManagerPath help *> $null
+            $script:JsonOutput = $true
+            $autoStartTemp = Join-Path $tempRoot 'autostart-unit'
+            [void](New-Item -ItemType Directory -Path $autoStartTemp -Force)
+
+            function New-MockComTask {
+                param(
+                    [string]$Description,
+                    [bool]$TaskEnabled,
+                    [int]$TaskState,
+                    [bool]$LogonEnabled,
+                    [switch]$NoLogonTrigger,
+                    [switch]$ComHandlerAction
+                )
+                $actionsList = New-Object 'System.Collections.Generic.List[object]'
+                if ($ComHandlerAction) {
+                    [void]$actionsList.Add([pscustomobject]@{ Type = 5; ClassId = '{00000000-0000-0000-0000-000000000000}' })
+                }
+                $actionsObj = [pscustomobject]@{ Items = $actionsList }
+                Add-Member -InputObject $actionsObj -MemberType ScriptProperty -Name Count -Value { return $this.Items.Count }
+                Add-Member -InputObject $actionsObj -MemberType ScriptMethod -Name Item -Value { param($i) return $this.Items[$i - 1] }
+
+                $triggersList = New-Object 'System.Collections.Generic.List[object]'
+                if (-not $NoLogonTrigger) {
+                    [void]$triggersList.Add([pscustomobject]@{ Type = 9; Enabled = $LogonEnabled; Delay = 'PT15S'; UserId = 'TEST\User' })
+                }
+                $triggersObj = [pscustomobject]@{ Items = $triggersList }
+                Add-Member -InputObject $triggersObj -MemberType ScriptProperty -Name Count -Value { return $this.Items.Count }
+                Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Item -Value { param($i) return $this.Items[$i - 1] }
+                Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Create -Value {
+                    param([int]$TriggerType)
+                    $created = [pscustomobject]@{ Type = $TriggerType; Enabled = $true; Delay = ''; UserId = '' }
+                    [void]$this.Items.Add($created)
+                    return $created
+                }
+                Add-Member -InputObject $triggersObj -MemberType ScriptMethod -Name Remove -Value {
+                    param([int]$Index)
+                    $this.Items.RemoveAt($Index - 1)
+                }
+                $defObj = [pscustomobject]@{
+                    RegistrationInfo = [pscustomobject]@{ Description = $Description }
+                    Actions = $actionsObj
+                    Triggers = $triggersObj
+                    Settings = [pscustomobject]@{ Enabled = $TaskEnabled }
+                    Principal = [pscustomobject]@{ LogonType = 3; UserId = 'TEST\User' }
+                }
+                return [pscustomobject]@{
+                    Enabled = $TaskEnabled
+                    State = $TaskState
+                    Definition = $defObj
+                }
+            }
+
+            $savedFuncs = @{}
+            foreach ($fn in @('Assert-Administrator', 'Get-RegisteredTaskFast', 'Register-UpdatedTaskDefinitionFast', 'Get-TargetStatus', 'Test-LocalTcpPort')) {
+                $savedFuncs[$fn] = (Get-Command $fn).ScriptBlock
+            }
+            try {
+                # 4a) Non-elevated throws ELEVATION_REQUIRED
+                Set-Item Function:Assert-Administrator -Value {
+                    throw (New-ManagerActionException 'ELEVATION_REQUIRED' 'Admin required' @{})
+                }
+                $elevCode = ''
+                try { [void](Set-ManagerAutoStart -ConfigPath (Join-Path $autoStartTemp 'missing.json') -AutoStart 'off') }
+                catch { if ($_.Exception.Data.Contains('ManagerErrorCode')) { $elevCode = [string]$_.Exception.Data['ManagerErrorCode'] } }
+                if ($elevCode -ne 'ELEVATION_REQUIRED') {
+                    throw "Set-ManagerAutoStart did not enforce Assert-Administrator (got '$elevCode')"
+                }
+
+                # 4b) 0 targets / missing config file initializes default config and persists settings.autoStart = false
+                Set-Item Function:Assert-Administrator -Value {}
+                $freshConfigPath = Join-Path $autoStartTemp 'fresh-config.json'
+                $freshOut = (Set-ManagerAutoStart -ConfigPath $freshConfigPath -AutoStart 'off') | ConvertFrom-Json
+                $freshReloaded = Read-ManagerConfig -Path $freshConfigPath
+                if (-not $freshOut.ok -or $freshOut.data.autoStart -ne $false -or (Get-ManagerAutoStartSetting $freshReloaded) -ne $false) {
+                    throw 'Set-ManagerAutoStart did not initialize missing config with settings.autoStart=false'
+                }
+
+                # 4c) Running + Disabled + Missing + Unowned targets
+                $multiConfigPath = Join-Path $autoStartTemp 'multi-config.json'
+                $multiCfg = New-DefaultConfig
+                foreach ($entry in @(
+                    @{ Name = 'run-t'; Host = '203.0.113.10'; User = 'u1'; Task = 'TaskRun'; Enabled = $true; Port = 17897 },
+                    @{ Name = 'dis-t'; Host = '203.0.113.11'; User = 'u2'; Task = 'TaskDis'; Enabled = $false; Port = 17898 },
+                    @{ Name = 'mis-t'; Host = '203.0.113.12'; User = 'u3'; Task = 'TaskMis'; Enabled = $true; Port = 17899 },
+                    @{ Name = 'unown-t'; Host = '203.0.113.13'; User = 'u4'; Task = 'TaskUnown'; Enabled = $true; Port = 17900 }
+                )) {
+                    Set-ConfigTarget $multiCfg ([pscustomobject]@{
+                        id = 'tgt-' + $entry.Name
+                        name = $entry.Name
+                        host = $entry.Host
+                        user = $entry.User
+                        taskName = $entry.Task
+                        enabled = $entry.Enabled
+                        sshPort = 22
+                        identityFile = (Join-Path $autoStartTemp ($entry.Name + '.ed25519'))
+                        identityManaged = $false
+                        remoteProxyPort = $entry.Port
+                        noProxyExtra = @()
+                    })
+                }
+                Save-ManagerConfig $multiCfg $multiConfigPath
+
+                $script:MockTasks = @{
+                    TaskRun = (New-MockComTask -Description 'Managed by clash-ssh-proxy-bootstrap; target=run-t; destination=u1@203.0.113.10' -TaskEnabled $true -TaskState 4 -LogonEnabled $true)
+                    TaskDis = (New-MockComTask -Description 'Managed by clash-ssh-proxy-bootstrap; target=dis-t; destination=u2@203.0.113.11' -TaskEnabled $false -TaskState 1 -LogonEnabled $true)
+                    TaskUnown = (New-MockComTask -Description 'Some third-party task' -TaskEnabled $true -TaskState 3 -LogonEnabled $true -ComHandlerAction)
+                }
+                $script:FailTaskRegisterOn = ''
+                Set-Item Function:Get-RegisteredTaskFast -Value {
+                    param([string]$TaskName)
+                    if ($script:MockTasks.ContainsKey($TaskName)) { return $script:MockTasks[$TaskName] }
+                    return $null
+                }
+                Set-Item Function:Register-UpdatedTaskDefinitionFast -Value {
+                    param([string]$TaskName, $Definition, [bool]$TaskEnabled)
+                    if ($script:FailTaskRegisterOn -eq $TaskName) {
+                        throw "Injected trigger update failure on $TaskName"
+                    }
+                    $script:MockTasks[$TaskName].Enabled = $TaskEnabled
+                    $script:MockTasks[$TaskName].Definition.Settings.Enabled = $TaskEnabled
+                }
+
+                $offRes = (Set-ManagerAutoStart -ConfigPath $multiConfigPath -AutoStart 'off') | ConvertFrom-Json
+                if (-not $offRes.ok -or
+                    $offRes.data.autoStart -ne $false -or
+                    (@($offRes.data.updatedTasks) -join ',') -ne 'TaskRun,TaskDis' -or
+                    (@($offRes.data.missingTasks) -join ',') -ne 'TaskMis' -or
+                    (@($offRes.data.skippedUnownedTasks) -join ',') -ne 'TaskUnown' -or
+                    $script:MockTasks['TaskRun'].Enabled -ne $true -or
+                    $script:MockTasks['TaskRun'].State -ne 4 -or
+                    $script:MockTasks['TaskDis'].Enabled -ne $false -or
+                    $script:MockTasks['TaskRun'].Definition.Triggers.Items[0].Enabled -ne $false -or
+                    $script:MockTasks['TaskDis'].Definition.Triggers.Items[0].Enabled -ne $false -or
+                    $script:MockTasks['TaskUnown'].Definition.Triggers.Items[0].Enabled -ne $true) {
+                    throw 'Set-ManagerAutoStart did not preserve task enabled/running states or handle missing/unowned tasks properly'
+                }
+
+                # 4d) Mid-loop failure rolls back already-modified tasks and leaves config untouched
+                $script:FailTaskRegisterOn = 'TaskDis'
+                $rollbackTriggered = $false
+                try { [void](Set-ManagerAutoStart -ConfigPath $multiConfigPath -AutoStart 'on') }
+                catch { $rollbackTriggered = $_.Exception.Message -like '*Injected trigger update failure*' }
+                $script:FailTaskRegisterOn = ''
+                $afterFailCfg = Read-ManagerConfig -Path $multiConfigPath
+                if (-not $rollbackTriggered -or
+                    (Get-ManagerAutoStartSetting $afterFailCfg) -ne $false -or
+                    $script:MockTasks['TaskRun'].Definition.Triggers.Items[0].Enabled -ne $false) {
+                    throw 'Set-ManagerAutoStart did not roll back modified task triggers and preserve config on failure'
+                }
+
+                # 4e) Doctor detects AUTOSTART_TRIGGER_DRIFT when an owned task trigger diverges from settings.autoStart
+                $script:MockTasks['TaskRun'].Definition.Triggers.Items[0].Enabled = $true
+                Set-Item Function:Test-LocalTcpPort -Value { param($HostName, $Port, $TimeoutMilliseconds) return $true }
+                Set-Item Function:Get-TargetStatus -Value {
+                    param($ManagerConfig, [string]$TargetName)
+                    return @($ManagerConfig.targets | ForEach-Object {
+                        [pscustomobject]@{
+                            Id = $_.id; Name = $_.name; Destination = "$($_.user)@$($_.host)"; Task = $_.taskName
+                            TaskState = if ($_.enabled) { 'Running' } else { 'Disabled' }; Enabled = [bool]$_.enabled
+                            SSH = 'OK'; Proxy = if ($_.enabled) { 'OK' } else { 'BLOCKED' }
+                            RemotePort = $_.remoteProxyPort; IdentityManaged = $false; DurationMs = 1; CheckedAt = '2026-12-01T00:00:00Z'
+                        }
+                    })
+                }
+                $driftDoc = (Invoke-ManagerDoctor -ConfigPath $multiConfigPath -AsJson) | ConvertFrom-Json
+                $driftIssue = @($driftDoc.data.issues | Where-Object { $_.code -eq 'AUTOSTART_TRIGGER_DRIFT' })
+                $runDocTarget = @($driftDoc.data.targets | Where-Object { $_.name -eq 'run-t' })[0]
+                if ($driftDoc.data.settings.autoStart -ne $false -or
+                    $driftIssue.Count -ne 1 -or
+                    $driftIssue[0].severity -ne 'warning' -or
+                    $runDocTarget.logonTriggerEnabled -ne $true -or
+                    $runDocTarget.autoStartSynced -ne $false) {
+                    throw 'Invoke-ManagerDoctor did not report AUTOSTART_TRIGGER_DRIFT and trigger sync fields accurately'
+                }
+
+                # 4f) Missing logon trigger creation and rollback + reconcile offline drift sync for disabled target
+                $script:MockTasks['TaskNoTrig'] = (New-MockComTask -Description 'Managed by clash-ssh-proxy-bootstrap; target=notrig-t; destination=u5@203.0.113.14' -TaskEnabled $false -TaskState 1 -LogonEnabled $false -NoLogonTrigger)
+                $syncCreated = Sync-RegisteredTaskLogonTrigger -RegisteredTask $script:MockTasks['TaskNoTrig'] -TaskName 'TaskNoTrig' -AutoStart $false
+                if (-not $syncCreated.Changed -or -not $syncCreated.CreatedTrigger -or
+                    $script:MockTasks['TaskNoTrig'].Definition.Triggers.Count -ne 1 -or
+                    $script:MockTasks['TaskNoTrig'].Definition.Triggers.Items[0].Enabled -ne $false -or
+                    $script:MockTasks['TaskNoTrig'].Definition.Triggers.Items[0].Delay -ne 'PT15S') {
+                    throw 'Sync-RegisteredTaskLogonTrigger did not recreate missing logon trigger cleanly'
+                }
+                Restore-RegisteredTaskLogonTrigger -TaskName 'TaskNoTrig' -PreviousStates $syncCreated.PreviousStates -CreatedTrigger
+                if ($script:MockTasks['TaskNoTrig'].Definition.Triggers.Count -ne 0) {
+                    throw 'Restore-RegisteredTaskLogonTrigger -CreatedTrigger did not remove newly created trigger'
+                }
+
+                $disabledOnlyCfgPath = Join-Path $autoStartTemp 'disabled-reconcile.json'
+                $disabledOnlyCfg = New-DefaultConfig
+                Set-ManagerAutoStartSetting -ManagerConfig $disabledOnlyCfg -Enabled $false
+                Set-ConfigTarget $disabledOnlyCfg ([pscustomobject]@{
+                    id = 'tgt-dis-only'
+                    name = 'dis-t'
+                    host = '203.0.113.11'
+                    user = 'u2'
+                    taskName = 'TaskDis'
+                    enabled = $false
+                    sshPort = 22
+                    identityFile = (Join-Path $autoStartTemp 'dis-t.ed25519')
+                    identityManaged = $false
+                    remoteProxyPort = 17898
+                    noProxyExtra = @()
+                })
+                Save-ManagerConfig $disabledOnlyCfg $disabledOnlyCfgPath
+                $script:MockTasks['TaskDis'].Definition.Triggers.Items[0].Enabled = $true
+                Set-Item Function:Test-LocalTcpPort -Value { param($HostName, $Port, $TimeoutMilliseconds) return $false }
+                $recOut = (Invoke-EnabledTargetReconciliation -ConfigPath $disabledOnlyCfgPath -AttemptLimit 1 -DelayMilliseconds 0) | ConvertFrom-Json
+                if (-not $recOut.ok -or (@($recOut.data.syncedTriggers) -join ',') -ne 'TaskDis' -or
+                    $script:MockTasks['TaskDis'].Definition.Triggers.Items[0].Enabled -ne $false -or
+                    $script:MockTasks['TaskDis'].Enabled -ne $false) {
+                    throw 'Invoke-EnabledTargetReconciliation did not sync drifted logon trigger for disabled target offline'
+                }
+            }
+            finally {
+                foreach ($fn in $savedFuncs.Keys) {
+                    Set-Item -Path ("Function:$fn") -Value $savedFuncs[$fn]
+                }
+                $script:JsonOutput = $false
+            }
+        }
+
+        # 5) Verify Bridge Start-StartupReconciliationIfNeeded skips auto-reconcile when settings.autoStart is false, and Invoke-ApiAction validates set-autostart.
+        $autoStartFalseCfgPath = Join-Path $tempRoot 'autostart-false.json'
+        Write-AtomicUtf8File -Path $autoStartFalseCfgPath -Content '{"version":1,"proxy":{"localHost":"127.0.0.1","localPort":7897},"defaults":{"sshPort":22,"identityFile":"~/.ssh/id_ed25519","remoteProxyPort":17897,"noProxyExtra":[]},"settings":{"autoStart":false},"targets":[{"name":"edge","host":"203.0.113.10","user":"ubuntu","enabled":true,"taskName":"ClashProxyTo-edge"}]}'
+        $origHasActive = (Get-Command Test-ManagerHasActiveTasks).ScriptBlock
+        $origInvokeJson = (Get-Command Invoke-ManagerJson).ScriptBlock
+        try {
+            $script:Config = $autoStartFalseCfgPath
+            $script:MutationQueue.Clear()
+            Set-Item Function:Test-ManagerHasActiveTasks -Value {
+                param([string]$ConfigPath)
+                return [pscustomobject]@{
+                    HasActive = $true
+                    Targets = @([pscustomobject]@{ Name = 'edge'; Enabled = $true; TaskState = 'Ready' })
+                }
+            }
+            Start-StartupReconciliationIfNeeded
+            if ($script:MutationQueue.Count -ne 0) {
+                throw 'Start-StartupReconciliationIfNeeded unexpectedly enqueued reconcile when settings.autoStart is false'
+            }
+
+            $autoStartTrueCfgPath = Join-Path $tempRoot 'autostart-true.json'
+            Write-AtomicUtf8File -Path $autoStartTrueCfgPath -Content '{"version":1,"proxy":{"localHost":"127.0.0.1","localPort":7897},"defaults":{"sshPort":22,"identityFile":"~/.ssh/id_ed25519","remoteProxyPort":17897,"noProxyExtra":[]},"settings":{"autoStart":true},"targets":[{"name":"edge","host":"203.0.113.10","user":"ubuntu","enabled":true,"taskName":"ClashProxyTo-edge"}]}'
+            $script:Config = $autoStartTrueCfgPath
+            Start-StartupReconciliationIfNeeded
+            if ($script:MutationQueue.Count -ne 1 -or $script:MutationQueue.Peek().Command -ne 'reconcile') {
+                throw 'Start-StartupReconciliationIfNeeded did not enqueue reconcile when settings.autoStart is true'
+            }
+            $script:MutationQueue.Clear()
+
+            foreach ($invalidPayload in @(
+                ([pscustomobject]@{ command = 'set-autostart' }),
+                ([pscustomobject]@{ command = 'set-autostart'; autoStart = 'false' }),
+                ([pscustomobject]@{ command = 'set-autostart'; autoStart = 0 }),
+                ([pscustomobject]@{ command = 'set-autostart'; autoStart = $null })
+            )) {
+                $invalidAutoStartCode = ''
+                try { [void](Invoke-ApiAction $invalidPayload) }
+                catch { if ($_.Exception.Data.Contains('ManagerErrorCode')) { $invalidAutoStartCode = [string]$_.Exception.Data['ManagerErrorCode'] } }
+                if ($invalidAutoStartCode -ne 'INVALID_REQUEST') {
+                    throw "Invoke-ApiAction did not reject invalid set-autostart payload with INVALID_REQUEST (got '$invalidAutoStartCode')"
+                }
+            }
+
+            $script:CapturedAutoStartCall = $null
+            Set-Item Function:Invoke-ManagerJson -Value {
+                param([string]$Command, [hashtable]$Parameters = @{})
+                $script:CapturedAutoStartCall = @{ Command = $Command; Parameters = $Parameters }
+                return [pscustomobject]@{ ok = $true; message = 'Disabled start on Windows sign-in for background tunnels.'; data = [pscustomobject]@{ autoStart = $false } }
+            }
+            $validAutoStartRes = Invoke-ApiAction ([pscustomobject]@{ command = 'set-autostart'; autoStart = $false })
+            if (-not $validAutoStartRes.ok -or $validAutoStartRes.autoStart -ne $false -or
+                $script:CapturedAutoStartCall.Command -ne 'set-autostart' -or
+                $script:CapturedAutoStartCall.Parameters.AutoStart -ne 'off') {
+                throw 'Invoke-ApiAction did not map set-autostart boolean cleanly to CLI -AutoStart off'
+            }
+        }
+        finally {
+            $script:MutationQueue.Clear()
+            Set-Item Function:Test-ManagerHasActiveTasks -Value $origHasActive
+            Set-Item Function:Invoke-ManagerJson -Value $origInvokeJson
         }
     }
     finally {

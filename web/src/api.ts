@@ -23,12 +23,14 @@ export interface ManagerActionResponse {
   identityCreated?: boolean
   publicKeyUpdated?: boolean
   alreadyRunning?: boolean
+  autoStart?: boolean
 }
 
 export interface ManagerActionOptions {
   deleteIdentityFile?: boolean
   skipRemoteUninstall?: boolean
   bootstrapIdentityFile?: string
+  autoStart?: boolean
 }
 
 let activeManagerRequests = 0

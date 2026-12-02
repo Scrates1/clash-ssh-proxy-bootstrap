@@ -11,6 +11,9 @@
     "remoteProxyPort": 17897,
     "noProxyExtra": []
   },
+  "settings": {
+    "autoStart": true
+  },
   "targets": [
     {
       "id": "tgt-0123456789abcdef0123456789abcdef",

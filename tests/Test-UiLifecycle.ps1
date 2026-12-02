@@ -52,6 +52,17 @@ function Assert-UiSessionWorks {
     if ($response.StatusCode -ne 200 -or $response.Content -notmatch '"ok":true') {
         throw 'Reopened browser did not receive a working manager session'
     }
+    $stateResponse = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Method GET `
+        -Uri ($uri.GetLeftPart([UriPartial]::Authority) + '/api/state') `
+        -Headers @{ 'X-Proxy-Manager-Token' = $token }
+    $stateJson = $stateResponse.Content | ConvertFrom-Json
+    if ($stateResponse.StatusCode -ne 200 -or
+        $null -eq $stateJson.settings -or
+        $stateJson.settings.autoStart -isnot [bool] -or
+        $null -eq $stateJson.runtime -or
+        $stateJson.runtime.isElevated -isnot [bool]) {
+        throw 'UI /api/state did not expose settings.autoStart and runtime.isElevated'
+    }
 }
 
 try {

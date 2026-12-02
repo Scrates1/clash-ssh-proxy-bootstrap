@@ -68,3 +68,16 @@ it('forwards skipRemoteUninstall options on remove actions', async () => {
     skipRemoteUninstall: true,
   })
 })
+
+it('sends set-autostart without target and preserves boolean autoStart', async () => {
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, autoStart: false }) })
+  vi.stubGlobal('fetch', fetchMock)
+  const response = await runAction('set-autostart', undefined, { autoStart: false })
+
+  expect(response).toEqual({ ok: true, autoStart: false })
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+  const parsed = JSON.parse(String(init.body)) as Record<string, unknown>
+  expect(parsed).toEqual({ command: 'set-autostart', autoStart: false })
+  expect('target' in parsed).toBe(false)
+})

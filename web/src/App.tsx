@@ -62,6 +62,7 @@ function App() {
 
   const [search, setSearch] = useState('')
   const [actionBusy, setActionBusy] = useState(false)
+  const [autoStartSaving, setAutoStartSaving] = useState(false)
   const [actionError, setActionError] = useState<UiError | null>(null)
   const [modalState, setModalState] = useState<ModalState>()
   const [activeNav, setActiveNav] = useState('Overview')
@@ -96,7 +97,7 @@ function App() {
       }
       return updateStatus
     }
-    if (manager.runtime) {
+    if (manager.runtime?.currentVersion) {
       return {
         currentVersion: manager.runtime.currentVersion,
         diskVersion: manager.runtime.diskVersion,
@@ -399,6 +400,21 @@ function App() {
           addLog('Health check completed.', 'default')
         } else if (command === 'update-all') {
           addLog('Synced all target scripts.', 'success')
+        } else if (command === 'set-autostart' && typeof options.autoStart === 'boolean') {
+          const nextAutoStart = options.autoStart
+          setManager((current) => ({
+            ...current,
+            settings: {
+              autoStart: nextAutoStart,
+              autoStartDriftedCount: 0,
+            },
+          }))
+          addLog(
+            nextAutoStart
+              ? 'Enabled start on Windows sign-in for background tunnels.'
+              : 'Disabled start on Windows sign-in for background tunnels.',
+            'success'
+          )
         }
       } else {
         const result = await runAction(command, target, options)
@@ -410,6 +426,16 @@ function App() {
       setActionError({ cause, fallbackKey: 'The operation failed.' })
     } finally {
       setActionBusy(false)
+    }
+  }
+
+  const handleSetAutoStart = async (nextAutoStart: boolean) => {
+    if (actionBusy || selfUpdatePhase !== 'idle') return
+    setAutoStartSaving(true)
+    try {
+      await mutate('set-autostart', undefined, { autoStart: nextAutoStart })
+    } finally {
+      setAutoStartSaving(false)
     }
   }
 
@@ -804,6 +830,16 @@ function App() {
                 selfUpdatePhase={selfUpdatePhase}
                 actionBusy={actionBusy}
                 targetCount={manager.targets.length}
+                autoStart={manager.settings?.autoStart ?? true}
+                autoStartDriftedCount={manager.settings?.autoStartDriftedCount ?? 0}
+                autoStartSaving={autoStartSaving}
+                autoStartDisabled={
+                  uiBusy ||
+                  Boolean(manager.configError) ||
+                  (manager.mode === 'live' && (bridgeStatus !== 'connected' || !manager.checkedAt))
+                }
+                isElevated={manager.mode === 'demo' || manager.runtime?.isElevated !== false}
+                onSetAutoStart={(next) => void handleSetAutoStart(next)}
                 onToggleAutoCheck={toggleAutoUpdate}
                 onCheckNow={() => void checkUpdatesNow()}
                 onApplyUpdate={() => void handleApplySelfUpdate()}

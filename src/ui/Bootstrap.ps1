@@ -881,6 +881,86 @@ function Get-UiTaskStateFast {
     }
 }
 
+function Get-UiTaskLogonTriggerSyncState {
+    param(
+        [string]$TaskName,
+        [string]$TargetName,
+        [string]$Destination,
+        [bool]$DesiredAutoStart
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TaskName)) { return 'missing' }
+    try {
+        if ($null -eq $script:UiTaskSchedulerRoot) {
+            $script:UiTaskSchedulerService = New-Object -ComObject 'Schedule.Service'
+            $script:UiTaskSchedulerService.Connect()
+            $script:UiTaskSchedulerRoot = $script:UiTaskSchedulerService.GetFolder('\')
+        }
+        $task = $script:UiTaskSchedulerRoot.GetTask($TaskName)
+        if ($null -eq $task) { return 'missing' }
+        $definition = $task.Definition
+        if ($null -eq $definition) { return 'unknown' }
+
+        $description = [string]$definition.RegistrationInfo.Description
+        $managedDesc = "Managed by clash-ssh-proxy-bootstrap; target=$TargetName; destination=$Destination"
+        $legacyDesc = "Clash SSH reverse proxy for $TargetName ($Destination)"
+        $owned = [string]::Equals($description, $managedDesc, [StringComparison]::Ordinal) -or
+            [string]::Equals($description, $legacyDesc, [StringComparison]::Ordinal)
+        if (-not $owned -and -not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+            $launcherPath = Join-Path (Join-Path $env:ProgramData 'ClashSshProxy\tasks') ($TargetName + '.vbs')
+            for ($idx = 1; $idx -le [int]$definition.Actions.Count; $idx++) {
+                $act = $definition.Actions.Item($idx)
+                if ($null -eq $act) { continue }
+                try {
+                    $exeName = [IO.Path]::GetFileName([string]$act.Path)
+                    $actArgs = [string]$act.Arguments
+                }
+                catch {
+                    continue
+                }
+                if ([string]::Equals($exeName, 'wscript.exe', [StringComparison]::OrdinalIgnoreCase) -and
+                    $actArgs.IndexOf($launcherPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $owned = $true
+                    break
+                }
+            }
+        }
+        if (-not $owned) { return 'unowned' }
+
+        $logonCount = 0
+        $allMatch = $true
+        $triggers = $definition.Triggers
+        for ($idx = 1; $idx -le [int]$triggers.Count; $idx++) {
+            $trigger = $triggers.Item($idx)
+            if ($null -ne $trigger -and [int]$trigger.Type -eq 9) {
+                $logonCount++
+                if ([bool]$trigger.Enabled -ne $DesiredAutoStart) {
+                    $allMatch = $false
+                }
+            }
+        }
+        if ($logonCount -eq 0 -or -not $allMatch) {
+            return 'drifted'
+        }
+        return 'synced'
+    }
+    catch [System.IO.FileNotFoundException] {
+        return 'missing'
+    }
+    catch [System.UnauthorizedAccessException] {
+        return 'missing'
+    }
+    catch [System.Runtime.InteropServices.COMException] {
+        if ($_.Exception.HResult -eq -2147024894 -or $_.Exception.HResult -eq -2147024891) {
+            return 'missing'
+        }
+        return 'unknown'
+    }
+    catch {
+        return 'unknown'
+    }
+}
+
 function Test-ManagerHasActiveTasks {
     param([string]$ConfigPath)
 

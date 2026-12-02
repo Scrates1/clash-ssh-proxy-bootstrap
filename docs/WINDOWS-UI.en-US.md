@@ -205,6 +205,25 @@ Starting a new Health check, Enable, or Disable operation for the same target
 cancels its older check. This prevents stale results or processes from
 remaining active. The log records the duration of each target check.
 
+### Settings: Start tunnels on Windows sign-in
+
+On the **Settings** page, the **Start tunnels on Windows sign-in** toggle
+controls the Windows `AtLogOn` triggers (15-second delay) of all managed tunnel
+scheduled tasks (`settings.autoStart` in `config.json`, enabled by default).
+
+- Turning this **On** starts enabled background tunnels silently 15 seconds
+  after Windows sign-in without opening the manager window.
+- Turning this **Off** disables the `AtLogOn` triggers on managed tunnel tasks
+  so tunnels do not launch automatically on sign-in. Currently running tunnels
+  are **not** stopped, per-target `enabled` states are unchanged, and the toggle
+  works offline even if Clash or Linux hosts are unreachable.
+- Changing this setting requires Administrator privileges (approve UAC via
+  `Open-ProxyManager.vbs`). The equivalent CLI command is
+  `.\proxy-manager.ps1 set-autostart -AutoStart on|off`.
+- If a managed task's logon trigger was manually changed in Task Scheduler, the
+  Settings card shows a drift notice with a **Sync triggers** button, and
+  `.\proxy-manager.ps1 doctor -Json` reports `AUTOSTART_TRIGGER_DRIFT`.
+
 ## Frequently asked questions
 
 ### Why is there no Start / Stop button?

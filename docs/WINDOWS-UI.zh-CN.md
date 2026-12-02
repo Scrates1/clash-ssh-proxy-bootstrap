@@ -156,6 +156,20 @@ PowerShell/SSH 进程。
 同一目标开始新的 Health check、Enable 或 Disable 时，旧检查会被自动取消，避免旧
 结果或旧进程继续占用时间。日志会记录每个目标的完成耗时。
 
+### 设置页：开机自启动
+
+在**设置**页面中，“开机自启动”开关用于控制所有受管代理隧道计划任务的 Windows 登录
+触发器（`AtLogOn`，固定延迟 15 秒，对应配置中的 `settings.autoStart`，默认开启）。
+
+- **开启**时，已启用的后台隧道会在登录 Windows 15 秒后静默启动，不会自动弹出管理界面窗口。
+- **关闭**时，会禁用受管隧道任务的登录触发器，下次登录 Windows 不会自动拉起隧道；
+  但**不会中断当前正在运行的隧道**，也不会改变各目标的 `enabled` 状态，且完全支持离线切换
+  （无需本机 Clash 在线或远端 Linux 可达）。
+- 修改该设置需要管理员权限（通过 `Open-ProxyManager.vbs` 同意 UAC 提权）。对应的命令行
+  入口为 `.\proxy-manager.ps1 set-autostart -AutoStart on|off`。
+- 若受管任务的登录触发器在系统任务计划程序中被手动改动，设置页会提示不一致并提供**立即同步**
+  按钮，`.\proxy-manager.ps1 doctor -Json` 也会上报 `AUTOSTART_TRIGGER_DRIFT` 告警。
+
 ## 常见问题
 
 ### 为什么没有 Start / Stop

@@ -10,7 +10,7 @@ This repository manages Windows-to-Linux Clash SSH reverse proxy tunnels. All st
 4. **Always use `proxy-manager.ps1` as the single source of truth**, preferring `-Json` for machine-readable output.
 5. **Respect Windows UAC / Administrator boundaries**:
    - **Read-only / non-elevated safe**: `doctor -Json`, `status -Json`, `validate-config -Json`, `prepare-ssh -Json`, `bootstrap-key`.
-   - **Elevated Administrator required**: `add`, `update`, `enable`, `disable`, `remove`, `reconcile`.
+   - **Elevated Administrator required**: `add`, `update`, `enable`, `disable`, `set-autostart`, `remove`, `reconcile`.
    - Always check `isElevated` from `.\proxy-manager.ps1 doctor -Json` before running mutating commands. If `isElevated` is `false`, do **not** bypass the manager or weaken scheduled-task ACLs—present the exact `proxy-manager.ps1` command for the user to run in an elevated PowerShell window (or instruct them to use `Open-ProxyManager.vbs`).
 6. **Require explicit user approval before deploying keys**:
    - Before using `-BootstrapIdentityFile` to upload a newly generated dedicated public key via an existing local private key, confirm with the user first.

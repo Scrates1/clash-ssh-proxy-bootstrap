@@ -129,7 +129,7 @@ proxy_on           # re-enable proxy variables in this shell
 | Overview | Check the local Clash endpoint, active tunnels, health, and attention items |
 | Targets | Add, inspect, edit, enable, disable, check, or remove targets |
 | Activity | Review health checks, recovery, enable/disable, and removal events |
-| Settings | Switch between English and Chinese, and manage release update reminders (Remind later, Skip version, Don't remind again) |
+| Settings | Switch between English and Chinese, toggle start on Windows sign-in for background tunnels, and manage release update reminders (Remind later, Skip version, Don't remind again) |
 
 Clicking a target row opens a separate target detail drawer; the page does not jump or scroll to another
 section. Refresh keeps the current layout and loads real local manager state instead of placeholder devices.
@@ -148,7 +148,8 @@ section. Refresh keeps the current layout and loads real local manager state ins
 
 Every operation is also available through `proxy-manager.ps1` as the single source of truth, with structured `-Json` output for automation and AI coding agents:
 
-- **One-command diagnostics**: `.\proxy-manager.ps1 doctor` (or `-Json`) checks configuration validity, elevation status, local Clash reachability, target tunnel health, and unused managed key files without modifying state.
+- **One-command diagnostics**: `.\proxy-manager.ps1 doctor` (or `-Json`) checks configuration validity, elevation status, local Clash reachability, startup trigger alignment, target tunnel health, and unused managed key files without modifying state.
+- **Start on Windows sign-in**: `.\proxy-manager.ps1 set-autostart -AutoStart on|off [-Json]` (elevated) toggles Windows sign-in (`AtLogOn`) triggers on managed tunnel scheduled tasks without stopping running tunnels or changing per-target enabled states.
 - **Passwordless / cloud server onboarding**: When a Linux server disables SSH password login and you already have an authorized local key, pass `-BootstrapIdentityFile ~/.ssh/id_ed25519` (or use the optional key option in the UI SSH wizard) to deploy the **newly generated dedicated public key** non-interactively without ever storing your existing key in `config.json`:
   ```powershell
   $prep = .\proxy-manager.ps1 prepare-ssh -Name edge-prod -RemoteHost 203.0.113.10 -RemoteUser ubuntu -Json | ConvertFrom-Json

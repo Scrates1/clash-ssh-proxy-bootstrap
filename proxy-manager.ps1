@@ -1,7 +1,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('add', 'adopt', 'prepare-ssh', 'bootstrap-key', 'status', 'doctor', 'reconcile', 'enable', 'disable', 'update', 'update-all', 'install-all', 'remove', 'validate-config', 'help')]
+    [ValidateSet('add', 'adopt', 'prepare-ssh', 'bootstrap-key', 'status', 'doctor', 'reconcile', 'enable', 'disable', 'set-autostart', 'update', 'update-all', 'install-all', 'remove', 'validate-config', 'help')]
     [string]$Command = 'help',
 
     [string]$Name,
@@ -16,6 +16,8 @@ param(
     [int]$RemoteProxyPort,
     [string]$TaskName,
     [AllowEmptyCollection()][AllowEmptyString()][string[]]$NoProxyExtra,
+    [ValidateSet('on', 'off')]
+    [string]$AutoStart,
     [string]$Config,
     [switch]$Json,
     [switch]$ThrowOnFailure,
@@ -64,7 +66,7 @@ try {
     $configMutationLock = $null
     try {
         if ($Command -in @(
-            'add', 'adopt', 'enable', 'disable',
+            'add', 'adopt', 'enable', 'disable', 'set-autostart',
             'update', 'update-all', 'install-all', 'remove'
         )) {
             $configMutationLock = Enter-ConfigMutationLock -Path $Config
@@ -78,7 +80,11 @@ try {
             'validate-config' {
                 $managerConfig = Read-ManagerConfig -Path $Config
                 Test-ManagerConfig $managerConfig
-                Write-CliResult -CommandName 'validate-config' -Message "Configuration is valid: $Config" -Data ([ordered]@{ configPath = $Config; targetCount = @($managerConfig.targets).Count })
+                Write-CliResult -CommandName 'validate-config' -Message "Configuration is valid: $Config" -Data ([ordered]@{
+                    configPath = $Config
+                    targetCount = @($managerConfig.targets).Count
+                    autoStart = (Get-ManagerAutoStartSetting $managerConfig)
+                })
             }
 
             'prepare-ssh' {
@@ -110,57 +116,11 @@ try {
             }
 
             'add' {
-                $managerConfig = Read-ManagerConfig -Path $Config -AllowMissing
-                Assert-GlobalProxyOverrideSafe $managerConfig 0 'add'
-                Update-GlobalProxyFromCli $managerConfig
-                if ($null -ne (Get-ConfigTarget $managerConfig $Name -AllowMissing)) {
-                    throw (New-ManagerActionException 'TARGET_ALREADY_EXISTS' "Target '$Name' already exists. Use update instead." @{ name = $Name })
-                }
-                $target = New-TargetFromCli $managerConfig $null
-                $installCompleted = $false
-                try {
-                    Install-Target $managerConfig $target $null $null
-                    $installCompleted = $true
-                    Set-ConfigTarget $managerConfig $target
-                    Save-ManagerConfig $managerConfig $Config
-                }
-                catch {
-                    if ($installCompleted) {
-                        Undo-CompletedTargetInstall $managerConfig $target $null -RemoveRemoteInstallation
-                    }
-                    throw
-                }
-                Write-CliResult -CommandName 'add' -Message "Added $($target.name). Configuration saved to $Config" -Data ([ordered]@{ id = $target.id; name = $target.name; task = $target.taskName; identityFile = $target.identityFile; identityManaged = [bool]$target.identityManaged })
+                Invoke-AddTargetCommand -ConfigPath $Config
             }
 
             'adopt' {
-                Assert-Administrator
-                $managerConfig = Read-ManagerConfig -Path $Config -AllowMissing
-                Assert-GlobalProxyOverrideSafe $managerConfig 0 'adopt'
-                Update-GlobalProxyFromCli $managerConfig
-                if ($null -ne (Get-ConfigTarget $managerConfig $Name -AllowMissing)) {
-                    throw "Target '$Name' is already managed"
-                }
-                $target = New-TargetFromCli $managerConfig $null
-                Assert-ClientTools
-                Assert-IdentityFile $target
-                $task = Get-ScheduledTask -TaskName $target.taskName -ErrorAction SilentlyContinue
-                if ($null -eq $task) {
-                    throw "Scheduled task '$($target.taskName)' does not exist"
-                }
-                if (-not (Test-TunnelTaskOwnedByTarget $task $target)) {
-                    throw "Scheduled task '$($target.taskName)' is not recognized as a clash-ssh-proxy-bootstrap task"
-                }
-                $target.enabled = $task.State -ne 'Disabled'
-                if (-not (Test-RemoteConnection $target)) {
-                    throw "SSH verification failed for $(Get-SshDestination $target)"
-                }
-                if ($target.enabled -and -not (Test-RemoteProxy $target)) {
-                    throw "Remote proxy verification failed for $($target.name)"
-                }
-                Set-ConfigTarget $managerConfig $target
-                Save-ManagerConfig $managerConfig $Config
-                Write-CliResult -CommandName 'adopt' -Message "Adopted $($target.name). Configuration saved to $Config" -Data ([ordered]@{ id = $target.id; name = $target.name; task = $target.taskName })
+                Invoke-AdoptTargetCommand -ConfigPath $Config
             }
 
             'status' {
@@ -184,59 +144,16 @@ try {
                 Disable-TargetAccess -ConfigPath $Config -TargetName $Name
             }
 
+            'set-autostart' {
+                Set-ManagerAutoStart -ConfigPath $Config -AutoStart $AutoStart
+            }
+
             'update' {
-                $managerConfig = Read-ManagerConfig -Path $Config
-                $previousManagerConfig = Copy-ManagerConfig $managerConfig
-                Assert-GlobalProxyOverrideSafe $managerConfig 1 'update'
-                Update-GlobalProxyFromCli $managerConfig
-                $existing = Get-ConfigTarget $managerConfig $Name
-                $previousTarget = Resolve-ConfiguredTarget $previousManagerConfig (Get-ConfigTarget $previousManagerConfig $Name)
-                $target = New-TargetFromCli $managerConfig $existing
-                $installCompleted = $false
-                try {
-                    Install-Target $managerConfig $target $previousManagerConfig $previousTarget
-                    $installCompleted = $true
-                    Set-ConfigTarget $managerConfig $target
-                    Save-ManagerConfig $managerConfig $Config
-                }
-                catch {
-                    if ($installCompleted) {
-                        Undo-CompletedTargetInstall $managerConfig $target $previousTarget -PreviousManagerConfig $previousManagerConfig
-                    }
-                    throw
-                }
-                Write-CliResult -CommandName 'update' -Message "Updated $($target.name)." -Data ([ordered]@{ id = $target.id; name = $target.name; task = $target.taskName; identityFile = $target.identityFile; identityManaged = [bool]$target.identityManaged })
+                Invoke-UpdateTargetCommand -ConfigPath $Config
             }
 
             { $_ -in @('update-all', 'install-all') } {
-                $managerConfig = Read-ManagerConfig -Path $Config
-                $previousManagerConfig = Copy-ManagerConfig $managerConfig
-                $proxyOverridden = $PSBoundParameters.ContainsKey('LocalProxyHost') -or $PSBoundParameters.ContainsKey('LocalProxyPort')
-                Update-GlobalProxyFromCli $managerConfig
-                Test-ManagerConfig $managerConfig
-                if (@($managerConfig.targets).Count -eq 0) {
-                    if ($proxyOverridden) { Save-ManagerConfig $managerConfig $Config }
-                    Write-CliResult -CommandName $Command -Message 'No configured targets to update.' -Data ([ordered]@{ count = 0 })
-                    break
-                }
-                $completedInstalls = New-Object 'System.Collections.Generic.List[object]'
-                try {
-                    foreach ($rawTarget in @($managerConfig.targets)) {
-                        $target = Resolve-ConfiguredTarget $managerConfig $rawTarget
-                        $previousTarget = Resolve-ConfiguredTarget $previousManagerConfig (Get-ConfigTarget $previousManagerConfig $target.name)
-                        Install-Target $managerConfig $target $previousManagerConfig $previousTarget
-                        [void]$completedInstalls.Add([pscustomobject]@{ Target = $target; PreviousTarget = $previousTarget })
-                    }
-                    Save-ManagerConfig $managerConfig $Config
-                }
-                catch {
-                    for ($idx = $completedInstalls.Count -1; $idx -ge 0; $idx--) {
-                        $completedInstall = $completedInstalls[$idx]
-                        Undo-CompletedTargetInstall $managerConfig $completedInstall.Target $completedInstall.PreviousTarget -PreviousManagerConfig $previousManagerConfig
-                    }
-                    throw
-                }
-                Write-CliResult -CommandName $Command -Message 'All targets were updated.' -Data ([ordered]@{ count = $completedInstalls.Count })
+                Invoke-UpdateAllTargetsCommand -ConfigPath $Config -CommandName $Command
             }
 
             'remove' {

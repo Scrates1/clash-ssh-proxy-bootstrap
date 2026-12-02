@@ -189,6 +189,7 @@ foreach ($term in @('Add target', 'Advanced SSH settings', 'Configure SSH login'
 
 $config = Get-Content -Raw -LiteralPath $exampleConfig | ConvertFrom-Json
 if ($config.version -ne 1) { throw 'Unexpected config version' }
+if ($config.settings.autoStart -ne $true) { throw 'Example settings.autoStart must be true' }
 if (@($config.targets).Count -ne 1) { throw 'Example must contain one target' }
 if ($config.targets[0].host -ne 'linux.example.com') { throw 'Example contains a non-placeholder host' }
 if ($config.targets[0].user -ne 'linuxuser') { throw 'Example contains a non-placeholder user' }
@@ -197,6 +198,10 @@ if ($config.targets[0].enabled -ne $true) { throw 'Example target must be enable
 $schema = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'config.schema.json') | ConvertFrom-Json
 if ($schema.properties.targets.items.properties.enabled.type -ne 'boolean') {
     throw 'Schema is missing the target enabled boolean'
+}
+if ($schema.properties.settings.properties.autoStart.type -ne 'boolean' -or
+    @($schema.required) -contains 'settings') {
+    throw 'Schema must define optional settings.autoStart boolean'
 }
 foreach ($propertyName in @('host', 'user')) {
     $pattern = [string]$schema.properties.targets.items.properties.$propertyName.pattern
@@ -220,9 +225,13 @@ try {
 
     $legacyConfig = Get-Content -Raw -LiteralPath $exampleConfig | ConvertFrom-Json
     $legacyConfig.targets[0].PSObject.Properties.Remove('enabled')
+    $legacyConfig.PSObject.Properties.Remove('settings')
     $legacyPath = Join-Path $temporaryRoot 'legacy.json'
     [IO.File]::WriteAllText($legacyPath, ($legacyConfig | ConvertTo-Json -Depth 8))
-    & $manager validate-config -Config $legacyPath
+    $legacyValidated = (& $manager validate-config -Config $legacyPath -Json) | ConvertFrom-Json
+    if (-not $legacyValidated.ok -or $legacyValidated.data.autoStart -ne $true) {
+        throw 'Legacy config without settings did not default autoStart to true'
+    }
 
     $emptyConfig = Get-Content -Raw -LiteralPath $exampleConfig | ConvertFrom-Json
     $emptyConfig.targets = @()
@@ -782,7 +791,7 @@ if (-not $managerEntrySource.Contains("'src/manager'") -or
     -not $managerEntrySource.Contains("'src/Common.ps1'")) {
     throw 'CLI entry does not load the shared and manager module layers'
 }
-foreach ($command in @('enable', 'disable', 'reconcile')) {
+foreach ($command in @('enable', 'disable', 'reconcile', 'set-autostart')) {
     if ($managerSource -notmatch [regex]::Escape("'$command'")) {
         throw "Manager command is missing: $command"
     }
@@ -862,7 +871,7 @@ $mutationWrapperMatch = [regex]::Match(
     '(?s)\$configMutationLock = \$null.*?Enter-ConfigMutationLock.*?switch \(\$Command\).*?finally.*?Exit-ConfigMutationLock'
 )
 $requiredMutationCommands = @(
-    'add', 'adopt', 'enable', 'disable',
+    'add', 'adopt', 'enable', 'disable', 'set-autostart',
     'update', 'update-all', 'install-all', 'remove'
 )
 $mutationCommandMatch = [regex]::Match(

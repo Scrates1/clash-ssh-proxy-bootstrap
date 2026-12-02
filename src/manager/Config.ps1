@@ -29,7 +29,41 @@ function New-DefaultConfig {
             remoteProxyPort = 17897
             noProxyExtra = @()
         }
+        settings = [pscustomobject]@{
+            autoStart = $true
+        }
         targets = @()
+    }
+}
+
+function Get-ManagerAutoStartSetting {
+    param([AllowNull()]$ManagerConfig)
+
+    if ($null -eq $ManagerConfig -or -not (Test-ObjectProperty $ManagerConfig 'settings')) {
+        return $true
+    }
+    $settingsObj = $ManagerConfig.settings
+    if ($null -eq $settingsObj -or -not (Test-ObjectProperty $settingsObj 'autoStart')) {
+        return $true
+    }
+    return [bool]$settingsObj.autoStart
+}
+
+function Set-ManagerAutoStartSetting {
+    param(
+        $ManagerConfig,
+        [bool]$Enabled
+    )
+
+    if (-not (Test-ObjectProperty $ManagerConfig 'settings') -or $null -eq $ManagerConfig.settings) {
+        Add-Member -InputObject $ManagerConfig -NotePropertyName 'settings' -NotePropertyValue ([pscustomobject]@{ autoStart = $Enabled }) -Force
+        return
+    }
+    if (Test-ObjectProperty $ManagerConfig.settings 'autoStart') {
+        $ManagerConfig.settings.autoStart = $Enabled
+    }
+    else {
+        Add-Member -InputObject $ManagerConfig.settings -NotePropertyName 'autoStart' -NotePropertyValue $Enabled -Force
     }
 }
 
@@ -308,7 +342,7 @@ function Test-ManagerConfig {
     param($ManagerConfig)
 
     Assert-ConfigObjectShape $ManagerConfig 'Configuration' `
-        @('$schema', 'version', 'proxy', 'defaults', 'targets') `
+        @('$schema', 'version', 'proxy', 'defaults', 'settings', 'targets') `
         @('version', 'proxy', 'defaults', 'targets')
     if ((Test-ObjectProperty $ManagerConfig '$schema') -and
         $ManagerConfig.'$schema' -isnot [string]) {
@@ -324,6 +358,13 @@ function Test-ManagerConfig {
     Assert-ConfigObjectShape $ManagerConfig.defaults 'defaults' `
         @('sshPort', 'identityFile', 'remoteProxyPort', 'noProxyExtra') `
         @('sshPort', 'identityFile', 'remoteProxyPort', 'noProxyExtra')
+    if (Test-ObjectProperty $ManagerConfig 'settings') {
+        Assert-ConfigObjectShape $ManagerConfig.settings 'settings' @('autoStart') @()
+        if ((Test-ObjectProperty $ManagerConfig.settings 'autoStart') -and
+            $ManagerConfig.settings.autoStart -isnot [bool]) {
+            throw 'settings.autoStart must be true or false'
+        }
+    }
     Assert-ConfigArray $ManagerConfig.targets 'targets'
 
     $localHostValue = Get-ObjectProperty $ManagerConfig.proxy 'localHost' $null
