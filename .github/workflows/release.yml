@@ -147,7 +147,7 @@ jobs:
           sha256sum -c "${archive}.sha256"
           echo "RELEASE_ARCHIVE=${archive}" >> "${GITHUB_ENV}"
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ env.RELEASE_ARCHIVE }}
       - name: Publish GitHub release
